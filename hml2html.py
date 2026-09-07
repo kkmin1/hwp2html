@@ -11,7 +11,10 @@ hml2html.py - 한글(HML) → HTML 변환기
 
 import xml.etree.ElementTree as ET
 import sys, re, os, base64, html, json, shutil
+from io import BytesIO
 from collections import defaultdict
+
+from PIL import Image
 
 from hml_table_renderer import render_table as render_shared_table
 
@@ -759,7 +762,8 @@ def container_to_svg(container_elem, eq_script_map):
 # ──────────────────────────────────────────────
 
 class HmlConverter:
-    def __init__(self, hml_path, render_svg=True, media_dir=None, fallback_images=None):
+    def __init__(self, hml_path, render_svg=True, media_dir=None,
+                 fallback_images=None, picture_images=None):
         self.hml_path  = hml_path
         self.render_svg = render_svg
         # media 폴더: HTML 파일과 같은 디렉토리의 'media' 서브폴더
@@ -767,6 +771,8 @@ class HmlConverter:
         self.media_counter = 0      # 미디어 파일 번호
         self.container_counter = 0
         self.fallback_images = list(fallback_images or [])
+        self.picture_images = list(picture_images or [])
+        self.picture_counter = 0
         self.media_prefix = self._build_media_prefix()
         self.tree = ET.parse(hml_path)
         self.root = self.tree.getroot()
@@ -892,6 +898,11 @@ class HmlConverter:
             for child in text_elem
             if child.tag == 'CHAR'
         ).strip()
+        # 본문과 제목이 같은 글자 크기를 쓰는 문서가 많다. 긴 문장이나
+        # 문장부호로 끝나는 텍스트는 크기/굵기와 무관하게 본문이다.
+        if (not plain_text or len(plain_text) > 80 or
+                plain_text.endswith(('.', '?', '!', '。', '？', '！'))):
+            return 'p'
         # 글머리표가 붙은 평문을 굵다는 이유만으로 제목으로 오인하지 않는다.
         if plain_text.startswith(('○', '◦', '●', '•', '·', '■', '□', '◆', '◇')):
             return 'p'
@@ -911,9 +922,11 @@ class HmlConverter:
                 return 'h1'
             elif height >= 1500:
                 return 'h2'
-            elif height >= 1200:
+            elif height >= 1200 and re.match(
+                    r'^\s*(?:\d+[.)]|[가-힣A-Za-z]+\s*[:：]|[Ⅰ-Ⅻ]+[.)])\s*\S',
+                    plain_text):
                 return 'h3'
-            elif bold and height >= 1000:
+            elif bold and height >= 1000 and len(plain_text) <= 40:
                 return 'h4'
             break
         return 'p'
@@ -923,7 +936,7 @@ class HmlConverter:
         p_elem,
         *,
         allow_heading: bool = True,
-        preserve_empty: bool = True,
+        preserve_empty: bool = False,
     ) -> str:
         """P 태그 → HTML 단락"""
         tag = self._get_heading_tag(p_elem) if allow_heading else 'p'
@@ -950,9 +963,8 @@ class HmlConverter:
             style_parts.append('margin:0.1em 0')
         style_attr = f' style="{";".join(style_parts)}"' if style_parts else ''
 
-        # h 태그 앞에 두 줄 띄기 + <br> (가독성 + 시각적 여백)
         if tag.startswith('h'):
-            return f'\n\n<{tag}{style_attr}><br>{content}</{tag}>\n'
+            return f'<{tag}{style_attr}>{content}</{tag}>\n'
 
         return f'<{tag}{style_attr}>{content}</{tag}>\n'
 
@@ -1112,7 +1124,7 @@ class HmlConverter:
                 self.para_to_html(
                     p,
                     allow_heading=not cell_mode,
-                    preserve_empty=True,
+                    preserve_empty=cell_mode,
                 )
             )
         return ''.join(parts)
@@ -1131,6 +1143,12 @@ class HmlConverter:
 
     def _save_media(self, data_bytes: bytes, ext: str) -> str:
         """media 폴더에 파일 저장 후 상대경로 반환"""
+        ext = (ext or 'png').lower().lstrip('.')
+        if ext == 'bmp':
+            with Image.open(BytesIO(data_bytes)) as image:
+                rel_path, fpath = self._next_media_path('png')
+                image.save(fpath, format='PNG')
+            return rel_path
         rel_path, fpath = self._next_media_path(ext)
         with open(fpath, 'wb') as f:
             f.write(data_bytes)
@@ -1145,6 +1163,22 @@ class HmlConverter:
 
     def picture_to_html(self, pic_elem) -> str:
         """PICTURE → HTML <img>"""
+        self.picture_counter += 1
+        # 한컴 HTML 내보내기가 만든 PNG/JPG는 브라우저 표시가 검증된
+        # 렌더링 결과다. HML BINDATA는 BMP/TMP 표기여도 실제 바이트가
+        # 그대로 표시되지 않는 경우가 있어 참조 이미지를 우선한다.
+        if self.media_dir and self.picture_counter <= len(self.picture_images):
+            source = self.picture_images[self.picture_counter - 1]
+            ext = os.path.splitext(source)[1].lower() or '.png'
+            if ext == '.bmp':
+                rel_path, target = self._next_media_path('png')
+                with Image.open(source) as image:
+                    image.save(target, format='PNG')
+            else:
+                rel_path, target = self._next_media_path(ext.lstrip('.'))
+                shutil.copy2(source, target)
+            return f'<img src="{rel_path}" style="max-width:100%;">\n'
+
         img = pic_elem.find('.//IMAGE')
         if img is None:
             return ''
@@ -1285,8 +1319,8 @@ class HmlConverter:
   h2 {{ font-size: 1.5em; border-bottom: 1px solid #999; padding-bottom: .2em; margin-top: 1.3em; }}
   h3 {{ font-size: 1.2em; margin-top: 1.1em; color: #444; }}
   h4, h5, h6 {{ font-size: 1.05em; margin-top: 1em; color: #555; }}
-  p  {{ margin: 0; }}
-  .hml-empty {{ height: 1.5em; line-height: 1.5em; }}
+  p  {{ margin: 0.38em 0; }}
+  .hml-empty {{ height: 0.35em; line-height: 0.35em; }}
   table {{
     border-collapse: collapse;
     width: 100%;

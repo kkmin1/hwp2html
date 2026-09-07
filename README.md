@@ -221,10 +221,12 @@ HTML 변환 핵심 모듈은 Python 표준 라이브러리를 중심으로 작�
 │  ├─ 경제학_graph_001.svg
 │  ├─ 경제학_graph_002_fallback.gif
 │  └─ 경제학_001.png
-└─ native_reference/
-   ├─ reference.html
-   └─ ... 한컴이 내보낸 참조 리소스
 ```
+
+한컴의 HTML 내보내기 결과는 그림과 수식의 변환 품질을 보완하기 위해
+시스템 임시 폴더에서만 사용합니다. 필요한 이미지는 `media/`로 복사하며,
+BMP 이미지는 PNG로 변환합니다. 최종 결과에는 `native_reference/`가 남지 않고
+HTML의 이미지 링크도 모두 `media/...`를 가리킵니다.
 
 ### `conversion-report.json`
 
