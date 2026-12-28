@@ -47,6 +47,99 @@ def char_text(char_elem) -> str:
 # 1. 한글 수식 스크립트 → LaTeX 변환기
 # ──────────────────────────────────────────────
 
+# 한글 수식의 행렬류 명령 → LaTeX 환경
+EQ_BLOCKS = {
+    'pmatrix': 'pmatrix', 'bmatrix': 'bmatrix', 'dmatrix': 'vmatrix', 'matrix': 'matrix',
+    'pile': 'matrix', 'lpile': 'matrix', 'rpile': 'matrix', 'cases': 'cases', 'eqalign': 'aligned',
+}
+
+
+def closing_brace(text: str, start: int) -> int:
+    """text[start] 의 '{' 와 짝이 되는 '}' 위치. 없으면 -1."""
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def convert_eq_blocks(text: str, nested: bool = False) -> str:
+    """pmatrix{a&b#c&d}, cases{...} 등을 중첩 깊이와 관계없이 환경으로 바꾼다."""
+    out = []
+    pos = 0
+    pattern = re.compile(r'(?<![a-zA-Z\\])(' + '|'.join(EQ_BLOCKS) + r')\s*\{')
+    while True:
+        match = pattern.search(text, pos)
+        end = closing_brace(text, match.end() - 1) if match else -1
+        if end < 0:
+            out.append(text[pos:])
+            return ''.join(out)
+        out.append(text[pos:match.start()])
+        env = EQ_BLOCKS[match.group(1)]
+        inner = convert_eq_blocks(text[match.end():end], True)
+        if env == 'aligned':
+            inner = re.sub(r'\s*#\s*$', '', inner)
+        if env == 'aligned' and (not nested or not re.search(r'[&#]', inner)):
+            out.append(inner)  # 바깥의 줄맞춤은 줄바꿈(#)만으로 충분하다.
+        else:
+            inner = re.sub(r'\s*&\s*', ' & ', inner)
+            inner = re.sub(r'\s*#\s*', r' \\\\ ', inner)
+            out.append(rf'\begin{{{env}}}{inner}\end{{{env}}}')
+        pos = end + 1
+
+
+def balance_latex(text: str) -> str:
+    """남는 '}' 를 빼고 빠진 '}', \\left, \\right 짝을 채운다.
+
+    한글은 짝이 안 맞는 수식도 그려 주지만 KaTeX 는 수식 전체를 거부한다.
+    짝이 맞는 수식은 그대로 돌려준다.
+    """
+    tokens = re.findall(r'\\(?:left|right)(?![a-zA-Z])\s*(?:\\[a-zA-Z]+|\\.|.)|\\[a-zA-Z]+|\\.|.', text, re.S)
+    kind = [
+        'left' if re.match(r'\\left(?![a-zA-Z])', t) else 'right' if re.match(r'\\right(?![a-zA-Z])', t) else t
+        for t in tokens
+    ]
+    # 묶음마다 [여는 토큰 위치, 닫히지 않은 \left 수]
+    stack = [[-1, 0]]
+    start_extra = ''
+    for i, name in enumerate(kind):
+        if name == '{':
+            stack.append([i, 0])
+        elif name == '}':
+            if len(stack) == 1:
+                tokens[i] = ''
+                continue
+            opened, lefts = stack.pop()
+            if lefts:
+                rest = kind[i + 1:]
+                before = ''.join(tokens[:opened]).rstrip()
+                argument = before.endswith(('_', '^', '}')) or re.search(r'\\[a-zA-Z]+$', before)
+                if not argument and rest.count('right') > rest.count('left'):
+                    # {LEFT ( a } b RIGHT ) 처럼 엇갈리면 묶음 쪽을 푼다.
+                    tokens[opened] = tokens[i] = ''
+                    stack[-1][1] += lefts
+                else:
+                    tokens[i] = r' \right.' * lefts + '}'
+        elif name == 'left':
+            stack[-1][1] += 1
+        elif name == 'right':
+            if stack[-1][1]:
+                stack[-1][1] -= 1
+            elif stack[-1][0] < 0:
+                start_extra += r'\left. '
+            else:
+                tokens[stack[-1][0]] += r'\left. '
+    tail = ''
+    while stack:
+        opened, lefts = stack.pop()
+        tail += r' \right.' * lefts + ('}' if opened >= 0 else '')
+    return (start_extra + ''.join(tokens) + tail).strip()
+
+
 def hwp_script_to_latex(script: str, force_bold_math: bool = False) -> str:
     """한글 수식 편집기 스크립트를 LaTeX로 변환"""
     # 한글은 U+00AD(숨은 하이픈)도 마이너스로 그리지만 브라우저는 숨긴다.
@@ -121,9 +214,10 @@ def hwp_script_to_latex(script: str, force_bold_math: bool = False) -> str:
     # ── 0단계: 구조 키워드 먼저 처리 (긴 패턴 우선) ──────────────────
 
     # 한글 수식 스크립트의 스타일 접두어(rm/bf/it) 처리
+    s = re.sub(r'\{\s*(?:rm|bf|it)\s*\}', '', s)  # 내용 없는 스타일 묶음
     s = re.sub(r'(?<![A-Za-z\\])rm\s+', RM_SENTINEL, s)
     s = re.sub(r'(?<![A-Za-z\\])rm(?=[A-Za-z({])', RM_SENTINEL, s)
-    s = re.sub(r'(?<![A-Za-z\\])(bf|it)\s+', '', s)
+    s = re.sub(r'(?<![A-Za-z\\])(bf|it)(?:\s+|$)', '', s)
     s = re.sub(r'(?<![A-Za-z\\])(bf|it)(?=[A-Za-z({])', '', s)
 
     # lna → \ln a
@@ -208,33 +302,11 @@ def hwp_script_to_latex(script: str, force_bold_math: bool = False) -> str:
     s = re.sub(r'bigg\s*\|', r'\\bigg|', s)
     s = re.sub(r'(?<![a-zA-Z\\])bigg\s*', r'\\bigg ', s)
 
-    # pmatrix{...#...} → \begin{pmatrix}...\end{pmatrix}
-    def convert_matrix(m):
-        inner = m.group(1)
-        # 열 구분자 & 변환, 행 구분자 \\ 변환
-        inner = re.sub(r'\s*&\s*', ' & ', inner)
-        inner = re.sub(r'\s*#\s*', r' \\\\ ', inner)
-        return r'\begin{pmatrix}' + inner + r'\end{pmatrix}'
-    s = re.sub(r'(?<![a-zA-Z])pmatrix\{((?:[^{}]|\{[^{}]*\})*)\}', convert_matrix, s)
+    # pmatrix/matrix/pile/cases/eqalign{...#...} → \begin{...}...\end{...}
+    s = convert_eq_blocks(s)
 
-    # matrix{...} → \begin{matrix}...
-    def convert_plain_matrix(m):
-        inner = m.group(1)
-        inner = re.sub(r'\s*&\s*', ' & ', inner)
-        inner = re.sub(r'\s*#\s*', r' \\\\ ', inner)
-        return r'\begin{matrix}' + inner + r'\end{matrix}'
-    s = re.sub(r'(?<![a-zA-Z])matrix\{((?:[^{}]|\{[^{}]*\})*)\}', convert_plain_matrix, s)
-
-    # pile{...#...} → 열벡터/세로쌓기용 matrix
-    def convert_pile(m):
-        inner = m.group(1)
-        inner = re.sub(r'\s*&\s*', ' & ', inner)
-        inner = re.sub(r'\s*#\s*', r' \\\\ ', inner)
-        return r'\begin{matrix}' + inner + r'\end{matrix}'
-    s = re.sub(r'(?<![a-zA-Z])pile\{((?:[^{}]|\{[^{}]*\})*)\}', convert_pile, s)
-
-    # eqalign{...} → 그냥 내용만 (aligned 환경으로 처리)
-    s = re.sub(r'(?<![a-zA-Z])eqalign\{([^{}]*)\}', r'\1', s)
+    # 굵은 세로줄은 KaTeX 구분 기호가 아니다.
+    s = s.replace('┃', '|')
 
     # TRIANGLE → \triangle
     s = re.sub(r'(?<![a-zA-Z])TRIANGLE(?![a-zA-Z])', r'\\triangle ', s)
@@ -397,8 +469,8 @@ def hwp_script_to_latex(script: str, force_bold_math: bool = False) -> str:
     s = re.sub(r'\\right\s+\]', r'\\right]', s)
     s = re.sub(r'\\left\s+\.',  r'\\left.',  s)
     s = re.sub(r'\\right\s+\.', r'\\right.', s)
-    s = re.sub(r'\\left\s+\{',  r'\\left\{', s)
-    s = re.sub(r'\\right\s+\}', r'\\right\}', s)
+    s = re.sub(r'\\left\s*\{',  r'\\left\{', s)
+    s = re.sub(r'\\right\s*\}', r'\\right\}', s)
 
     # ── 5단계: 기타 정리 ──────────────────────────────────────────────
     # 키워드 치환 후 남은 over 패턴 재처리 (\partial 등이 들어간 경우)
@@ -416,10 +488,10 @@ def hwp_script_to_latex(script: str, force_bold_math: bool = False) -> str:
     # prime(') 뒤에 ^{n} 이 오는 경우 수정
     # KaTeX에서 y' ^{2} 는 오류 → y^{'2} 가 올바른 형태
     # 이중 prime 먼저 처리 (긴 패턴 우선)
-    s = re.sub(r"([a-zA-Z\}])\s*' '\s*\^\{([^}]+)\}", r"\1^{''\2}", s)
-    s = re.sub(r"([a-zA-Z\}])\s*''\s*\^\{([^}]+)\}", r"\1^{''\2}", s)
-    # 단일 prime
-    s = re.sub(r"([a-zA-Z\}])\s*'\s*\^\{([^}]+)\}", r"\1^{'\2}", s)
+    # 띄어 쓴 연속 prime 은 KaTeX 에서 이중 위첨자 오류이므로 먼저 붙인다.
+    s = re.sub(r"(?:\s*\\[,;])+\s*'", " '", s)
+    s = re.sub(r"'(?:\s*')+", lambda m: "'" * m.group(0).count("'"), s)
+    s = re.sub(r"([a-zA-Z\}])\s*('+)\s*\^\{([^}]+)\}", r"\1^{\2\3}", s)
     s = re.sub(r'\\int\s*_\{([a-zA-Z]+)\}', lambda m: r'\int_{\text{' + m.group(1) + '}}', s)
 
     # 빈 적분 구간 정리: \int _{} ^{} {} → \int (KaTeX 오류 방지)
@@ -462,6 +534,8 @@ def hwp_script_to_latex(script: str, force_bold_math: bool = False) -> str:
     s = re.sub(r'\s*\\\\\s*', r' \\\\ ', s)
     # 연속 공백 정리
     s = re.sub(r'  +', ' ', s).strip()
+
+    s = balance_latex(s)
 
     # LQ 문제의 행렬기호는 굵게 조판
     s = style_lq_matrix_symbols(s)
