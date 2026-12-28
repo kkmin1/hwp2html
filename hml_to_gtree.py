@@ -33,6 +33,7 @@ UNICODE_SUBSCRIPT_MAP = str.maketrans({
     "=": "₌",
     "(": "₍",
     ")": "₎",
+    "t": "ₜ", "i": "ᵢ", "j": "ⱼ", "n": "ₙ", "k": "ₖ", "m": "ₘ", "p": "ₚ", "s": "ₛ",
 })
 
 
@@ -130,11 +131,134 @@ def color_from_hwp_int(color_int: str | None) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+# 한글 PDF 에서 잰 화살촉 길이(=너비): 작게 5.76pt, 보통 11.52pt
+ARROW_UNITS = {"Small": 576, "Medium": 1152, "Large": 1728}
+ARROW_STYLES = {"Arrow", "Spear", "ConcaveArrow"}
+
+
+def is_no_color(color_int: str | None) -> bool:
+    """COLORREF 최상위 바이트가 FF 이면 '색 없음'이다."""
+    try:
+        return int(color_int or "0") >> 24 & 0xFF == 0xFF
+    except ValueError:
+        return False
+
+
 def px(value: str | None, default: float = 0.0) -> float:
     try:
         return float(value or default) * SVG_SCALE
     except ValueError:
         return default
+
+
+def is_rotated(mat) -> bool:
+    return abs(mat[1]) > 0.01 or abs(mat[3]) > 0.01
+
+
+LATEX_SYMBOLS = {
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "varepsilon": "ε",
+    "zeta": "ζ", "eta": "η", "theta": "θ", "vartheta": "ϑ", "iota": "ι", "kappa": "κ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "rho": "ρ", "sigma": "σ",
+    "tau": "τ", "upsilon": "υ", "phi": "φ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
+    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ", "Pi": "Π", "Sigma": "Σ",
+    "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω", "triangle": "△", "partial": "∂", "nabla": "∇",
+    "infty": "∞", "times": "×", "div": "÷", "cdot": "·", "pm": "±", "mp": "∓", "le": "≤",
+    "leq": "≤", "ge": "≥", "geq": "≥", "ne": "≠", "neq": "≠", "approx": "≈", "equiv": "≡",
+    "prime": "′", "to": "→", "rightarrow": "→", "leftarrow": "←",
+    "Rightarrow": "⇒", "int": "∫", "sum": "∑", "prod": "∏", "sqrt": "√", "circ": "°",
+    "cdots": "⋯", "ldots": "…", "therefore": "∴", "because": "∵", "in": "∈",
+}
+LATEX_ACCENTS = {
+    "hat": "\u0302", "widehat": "\u0302", "tilde": "\u0303", "widetilde": "\u0303",
+    "bar": "\u0304", "overline": "\u0304", "dot": "\u0307", "ddot": "\u0308", "vec": "\u20d7",
+}
+LATEX_IGNORED = {"left", "right", "displaystyle", "rm", "it", "bf", "limits"}
+LATEX_WRAPPERS = {"mathrm", "text", "mathbf", "mathit", "operatorname", "boldsymbol", "textbf"}
+
+
+def latex_runs(latex: str, level: str = "") -> list[list]:
+    """그래프 라벨용 간단한 LaTeX → [글자, '' | 'sub' | 'sup', 기울임] 목록."""
+    latex = re.sub(
+        r"\\begin\{(\w*)matrix\}(.*?)\\end\{\1matrix\}",
+        lambda m: "(" + re.sub(r"\s*\\\\\s*", r",\\ ", m.group(2).strip()).replace("&", r"\ ") + ")",
+        latex, flags=re.S)
+    tokens = re.findall(r"\\[A-Za-z]+|\\.|[{}_^]|\s+|[^\\{}_^\s]", latex)
+    pos = 0
+
+    def group() -> str:
+        nonlocal pos
+        while pos < len(tokens) and tokens[pos].isspace():
+            pos += 1
+        if pos >= len(tokens):
+            return ""
+        if tokens[pos] != "{":
+            pos += 1
+            return tokens[pos - 1]
+        depth, start = 1, pos + 1
+        pos += 1
+        while pos < len(tokens) and depth:
+            depth += (tokens[pos] == "{") - (tokens[pos] == "}")
+            pos += 1
+        return " ".join(tokens[start:pos - 1 if depth == 0 else pos])
+
+    runs: list[list] = []
+
+    def add(text: str, italic: bool = False):
+        if runs and runs[-1][1] == level and runs[-1][2] == italic:
+            runs[-1][0] += text
+        else:
+            runs.append([text, level, italic])
+
+    while pos < len(tokens):
+        token = tokens[pos]
+        pos += 1
+        if token in "_^":
+            runs.extend(latex_runs(group(), level or ("sub" if token == "_" else "sup")))
+        elif token in "{}" or token.isspace():
+            continue
+        elif token.startswith("\\"):
+            name = token[1:]
+            if name == "frac":
+                top, bottom = latex_runs(group(), level), latex_runs(group(), level)
+                wrap = lambda part: ([["(", level, False], *part, [")", level, False]]
+                                     if len(runs_to_text(part)) > 1 else part)
+                part = [*wrap(top), ["/", level, False], *wrap(bottom)]
+                # 앞뒤에 곱해지는 것이 있으면 묶어서 1/2y 같은 오해를 막는다.
+                rest = re.match(r"(?:\s|\{|\\left)*(?!\\right)(\\?\w|\()", "".join(tokens[pos:]))
+                before = runs[-1][0][-1:] if runs else ""
+                if before.isalnum() or before == ")" or rest:
+                    part = [["(", level, False], *part, [")", level, False]]
+                runs.extend(part)
+            elif name in LATEX_ACCENTS:
+                for text, sub, italic in latex_runs(group(), level):
+                    runs.append([text[:1] + LATEX_ACCENTS[name] + text[1:], sub, italic])
+            elif name in LATEX_WRAPPERS:
+                runs.extend([text, sub, False] for text, sub, _ in latex_runs(group(), level))
+            elif name in LATEX_SYMBOLS:
+                add(LATEX_SYMBOLS[name], name.islower() and LATEX_SYMBOLS[name].isalpha())
+            elif name in LATEX_IGNORED:
+                continue
+            elif name in {",", ";", ":", " ", "quad", "qquad", "!"}:
+                add("" if name == "!" else " ")
+            else:
+                add(name)
+        else:
+            add("−" if token == "-" else token, token.isalpha() and token.isascii())
+    return [run for run in runs if run[0]]
+
+
+def runs_to_text(runs) -> str:
+    """첨자를 가능한 한 유니코드로 바꾼 평문."""
+    parts = []
+    for text, level, _ in runs:
+        if level == "sub":
+            mapped = text.replace("−", "-").translate(UNICODE_SUBSCRIPT_MAP)
+            parts.append(mapped if mapped != text or not text.strip() else f"_{text}")
+        elif level == "sup":
+            parts.append(f"^{text}")
+        else:
+            parts.append(text)
+    return "".join(parts).strip()
 
 
 class GTreeBuilder:
@@ -285,29 +409,44 @@ class GTreeBuilder:
             return "#000000", 1.5, "none", "none"
 
         stroke = color_from_hwp_int(shape.get("Color"))
-        if shape.get("Alpha") == "255":
-            stroke = "none"
-        width = max(0.5, px(shape.get("Width"), 141.0) * 0.4)
-
         style = shape.get("Style", "Solid")
-        if style == "Dot":
+        if shape.get("Alpha") == "255" or style == "None":
+            stroke = "none"
+        # 굵기 0(또는 생략)은 한글의 가장 가는 선 0.1mm 이다.
+        width = max(1.0, px(shape.get("Width"), 0.0))
+
+        if style in {"Dot", "Circle"}:
             dash = "dotted"
-        elif style == "Dash":
+        elif "Dash" in style:
             dash = "dashed"
         else:
             dash = "none"
 
-        tail = shape.get("TailStyle", "Normal")
-        head = shape.get("HeadStyle", "Normal")
-        if tail == "Arrow" and head == "Arrow":
-            arrow = "both"
-        elif tail == "Arrow":
-            arrow = "end"
-        elif head == "Arrow":
-            arrow = "start"
-        else:
-            arrow = "none"
+        # Head 는 시작점, Tail 은 끝점의 화살촉이다.
+        head = shape.get("HeadStyle", "Normal") in ARROW_STYLES
+        tail = shape.get("TailStyle", "Normal") in ARROW_STYLES
+        arrow = "both" if head and tail else "end" if tail else "start" if head else "none"
         return stroke, width, dash, arrow
+
+    def line_extras(self, elem: ET.Element) -> dict:
+        """선의 투명도와 화살촉 크기 [시작, 끝]. 화살촉은 선 굵기와 무관하다."""
+        shape = elem.find(".//LINESHAPE")
+        if shape is None:
+            return {}
+        extras = {}
+        alpha = int(shape.get("Alpha", "0") or 0)
+        if 0 < alpha < 255:
+            extras["strokeOpacity"] = round(1 - alpha / 255, 3)
+        extras["arrowSize"] = [
+            next((round(units * SVG_SCALE, 1) for name, units in ARROW_UNITS.items()
+                  if shape.get(key, "SmallSmall").startswith(name)), 20.2)
+            for key in ("HeadSize", "TailSize")
+        ]
+        if "Spear" in (shape.get("HeadStyle"), shape.get("TailStyle")):
+            extras["arrowOpen"] = True
+        if shape.get("Style") == "Circle":
+            extras["cap"] = "round"
+        return extras
 
     def fill_style(self, elem: ET.Element) -> tuple[str, bool, int]:
         drawing = elem.find("DRAWINGOBJECT")
@@ -317,6 +456,8 @@ class GTreeBuilder:
         if brush is None:
             return "#ffffff", True, 100
 
+        if is_no_color(brush.get("FaceColor")):
+            return "#ffffff", True, 100
         alpha = int(brush.get("Alpha", "0") or "0")
         if alpha >= 255:
             return color_from_hwp_int(brush.get("FaceColor")), True, 100
@@ -338,7 +479,7 @@ class GTreeBuilder:
             char_shape_id = text_node.get("CharShape")
             if char_shape_id:
                 break
-        fs = max(12, min(28, round(box_h * 0.55)))
+        fs = round(1000 * SVG_SCALE)
         tc = "#1a1a18"
         bold = False
         if char_shape_id:
@@ -346,7 +487,7 @@ class GTreeBuilder:
             if root is not None:
                 cs = root.find(f".//CHARSHAPE[@Id='{char_shape_id}']")
                 if cs is not None:
-                    fs = max(fs, round(float(cs.get("Height", "1000")) / 40.0))
+                    fs = max(8, round(float(cs.get("Height", "1000")) * SVG_SCALE))
                     tc = color_from_hwp_int(cs.get("TextColor", "0"))
                     bold = cs.find("BOLD") is not None
         return fs, tc, bold
@@ -365,34 +506,83 @@ class GTreeBuilder:
         return text
 
     def label_objects(self, elem: ET.Element, xpos: float, ypos: float, cw: float, ch: float):
-        text = "".join(c.text or "" for c in elem.iter("CHAR")).strip()
-        scripts = [s.text.strip() for s in elem.iter("SCRIPT") if s.text and s.text.strip()]
-        if scripts:
-            text = scripts[0]
-        if not text:
-            return
-        text = self.normalize_label_text(text)
-        fs, tc, bold = self.text_style(elem, ch)
-        self.objects.append({
-            "id": self.uid(),
-            "type": "text",
-            "x": round(xpos + cw / 2),
-            "y": round(ypos + ch / 2),
-            "text": text,
-            "fs": fs,
-            "tc": tc,
-            "bold": bold,
-            "italic": False,
-            "align": "middle",
-            "opacity": 1,
-        })
-        self.update_bounds(xpos, ypos, xpos + cw, ypos + ch)
+        """글상자의 문단마다 text 객체를 만든다.
 
-    def add_rect(self, elem: ET.Element, bbox: tuple[float, float, float, float]):
+        text 는 편집기용 평문, runs 는 첨자·기울임을 살린 SVG 출력용이다.
+        """
+        root = getattr(self, "_root", None)
+        lines = []
+        for para in elem.iter("P"):
+            runs = []
+            for text_node in para.findall("TEXT"):
+                shape = root.find(f".//CHARSHAPE[@Id='{text_node.get('CharShape', '')}']") if root is not None else None
+                level = ("" if shape is None else "sub" if shape.find("SUBSCRIPT") is not None
+                         else "sup" if shape.find("SUPERSCRIPT") is not None else "")
+                for node in text_node:
+                    if node.tag == "CHAR":
+                        value = "".join(node.itertext())
+                        if value:
+                            runs.append([value, level, False])
+                    elif node.tag == "SCRIPT" or node.tag == "EQUATION":
+                        script = node if node.tag == "SCRIPT" else node.find("SCRIPT")
+                        if script is not None and script.text:
+                            runs.extend(latex_runs(self.hml2html.hwp_script_to_latex(script.text)))
+            if any(run[0].strip() for run in runs):
+                lines.append((para, runs))
+        if not lines:
+            return
+        fs, tc, bold = self.text_style(elem, ch)
+        line_height = fs * 1.6
+        top = ypos + ch / 2 - line_height * (len(lines) - 1) / 2
+        margin = 283 * SVG_SCALE
+        for index, (para, runs) in enumerate(lines):
+            align = "left"
+            if root is not None:
+                shape = root.find(f".//PARASHAPE[@Id='{para.get('ParaShape', '')}']")
+                align = {"Center": "middle", "Right": "right"}.get(
+                    shape.get("Align", "") if shape is not None else "", "left")
+            width = sum(
+                sum(1.0 if ord(c) > 0x2E80 else 0.52 for c in text) * (0.7 if level else 1.0)
+                for text, level, _ in runs
+            ) * fs
+            # 글이 상자보다 넓으면 한글도 줄을 바꾸거나 넘치므로 왼쪽을 기준으로 둔다.
+            x = {"left": xpos + margin, "middle": xpos + cw / 2, "right": xpos + cw - margin}[align]
+            left = {"left": x, "middle": x - width / 2, "right": x - width}[align]
+            y = top + line_height * index
+            self.objects.append({
+                "id": self.uid(),
+                "type": "text",
+                "x": round(x),
+                "y": round(y),
+                "text": runs_to_text(runs),
+                "runs": runs,
+                "fs": fs,
+                "tc": tc,
+                "bold": bold,
+                "italic": False,
+                "align": align,
+                "opacity": 1,
+            })
+            self.update_bounds(left, y - fs * 0.6, left + width, y + fs * 0.6)
+
+    def add_rect(self, elem: ET.Element, bbox: tuple[float, float, float, float], sc=None, mat=None):
         xpos, ypos, x2, y2 = bbox
         cw, ch = x2 - xpos, y2 - ypos
         stroke, sw, _, _ = self.line_style(elem)
         fill, fill_none, fill_opacity = self.fill_style(elem)
+        if mat is not None and sc is not None and is_rotated(mat):
+            width, height = float(sc.get("OriWidth", "0")), float(sc.get("OriHeight", "0"))
+            corners = [self.apply_mat(mat, x, y)
+                       for x, y in ((0, 0), (width, 0), (width, height), (0, height))]
+            self.objects.append({
+                "id": self.uid(), "type": "polygon",
+                "points": [[round(x), round(y)] for x, y in corners],
+                "stroke": stroke, "sw": round(sw, 2), "dash": self.line_style(elem)[2],
+                "fill": fill, "fillNone": fill_none, "fillOpacity": fill_opacity, "opacity": 1,
+            })
+            self.update_bounds(xpos, ypos, x2, y2)
+            self.label_objects(elem, xpos, ypos, cw, ch)
+            return
         obj = {
             "id": self.uid(),
             "type": "rect",
@@ -400,7 +590,8 @@ class GTreeBuilder:
             "y": round(ypos),
             "w": max(1, round(cw)),
             "h": max(1, round(ch)),
-            "rx": 3,
+            "rx": round(min(cw, ch) * min(float(elem.get("Ratio", "0") or 0), 50) / 100, 1),
+            "dash": self.line_style(elem)[2],
             "stroke": stroke,
             "sw": round(sw, 2),
             "fill": fill,
@@ -413,51 +604,48 @@ class GTreeBuilder:
         self.label_objects(elem, xpos, ypos, cw, ch)
 
     def add_ellipse(self, elem: ET.Element, sc: ET.Element, mat):
-        stroke, sw, _, _ = self.line_style(elem)
+        stroke, sw, dash, _ = self.line_style(elem)
         fill, fill_none, fill_opacity = self.fill_style(elem)
-        center_x = float(elem.get("CenterX", sc.get("OriWidth", "0")))
-        center_y = float(elem.get("CenterY", sc.get("OriHeight", "0")))
-        axis_x = float(elem.get("Axis2X", "0")) or (float(sc.get("OriWidth", "0")) / 2.0)
-        axis_y = float(elem.get("Axis1Y", "0")) or (float(sc.get("OriHeight", "0")) / 2.0)
-        cx, cy = self.apply_mat(mat, center_x, center_y)
-        px_rx, _ = self.apply_mat(mat, center_x + axis_x, center_y)
-        _, py_ry = self.apply_mat(mat, center_x, center_y + axis_y)
-        rx = max(4.5, abs(px_rx - cx))
-        ry = max(4.5, abs(py_ry - cy))
+        half_w = float(sc.get("OriWidth", "0")) / 2.0
+        half_h = float(sc.get("OriHeight", "0")) / 2.0
+        center = (float(elem.get("CenterX", half_w)), float(elem.get("CenterY", half_h)))
+        # Axis1/Axis2 는 반지름이 아니라 두 축이 타원과 만나는 점의 좌표다.
+        axes = [(float(elem.get(f"Axis{i}X", "0")), float(elem.get(f"Axis{i}Y", "0"))) for i in (1, 2)]
+        if any(math.dist(center, axis) < 1 for axis in axes) or axes[0] == axes[1]:
+            axes = [(center[0] + half_w, center[1]), (center[0], center[1] + half_h)]
+        if elem.get("HasArcProperty") == "true":
+            self.warnings.append("ELLIPSE arc property ignored")
+        cx, cy = self.apply_mat(mat, *center)
+        (ux, uy), (vx, vy) = [
+            (x - cx, y - cy) for x, y in (self.apply_mat(mat, *axis) for axis in axes)
+        ]
+        rx, ry = max(2.0, math.hypot(ux, uy)), max(2.0, math.hypot(vx, vy))
+        angle = math.degrees(math.atan2(uy, ux)) % 180
+        if min(abs(angle - a) for a in (0, 180)) < 0.5:
+            angle = 0.0
+        elif abs(angle - 90) < 0.5:
+            rx, ry, angle = ry, rx, 0.0
 
-        if abs(rx - ry) <= 1:
-            obj = {
-                "id": self.uid(),
-                "type": "circle",
-                "cx": round(cx),
-                "cy": round(cy),
-                "r": round(rx),
-                "stroke": stroke,
-                "sw": round(sw, 2),
-                "fill": fill,
-                "fillNone": fill_none,
-                "fillOpacity": fill_opacity,
-                "opacity": 1,
-            }
+        circle = abs(rx - ry) <= 1
+        obj = {"id": self.uid(), "type": "circle" if circle else "ellipse",
+               "cx": round(cx), "cy": round(cy)}
+        if circle:
+            obj["r"] = round(rx)
         else:
-            obj = {
-                "id": self.uid(),
-                "type": "ellipse",
-                "cx": round(cx),
-                "cy": round(cy),
-                "rx": round(rx),
-                "ry": round(ry),
-                "stroke": stroke,
-                "sw": round(sw, 2),
-                "fill": fill,
-                "fillNone": fill_none,
-                "fillOpacity": fill_opacity,
-                "opacity": 1,
-            }
+            obj.update(rx=round(rx), ry=round(ry))
+            if angle:
+                obj["rotation"] = round(angle, 2)
+        obj.update({
+            "stroke": stroke, "sw": round(sw, 2), "dash": dash, "fill": fill,
+            "fillNone": fill_none, "fillOpacity": fill_opacity, "opacity": 1,
+        })
         self.objects.append(obj)
-        self.update_bounds(cx - rx, cy - ry, cx + rx, cy + ry)
+        t = math.radians(0 if circle else angle)
+        ex = math.hypot(rx * math.cos(t), ry * math.sin(t))
+        ey = math.hypot(rx * math.sin(t), ry * math.cos(t))
+        self.update_bounds(cx - ex, cy - ey, cx + ex, cy + ey)
 
-    def add_line_object(self, x1: float, y1: float, x2: float, y2: float, stroke: str, sw: float, dash: str, arrow: str):
+    def add_line_object(self, x1: float, y1: float, x2: float, y2: float, stroke: str, sw: float, dash: str, arrow: str, extras=None):
         if math.hypot(x2 - x1, y2 - y1) < 1:
             return
         obj = {
@@ -472,6 +660,7 @@ class GTreeBuilder:
             "dash": dash,
             "arrow": arrow,
             "opacity": 1,
+            **(extras or {}),
         }
         self.objects.append(obj)
         self.update_bounds(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
@@ -482,20 +671,42 @@ class GTreeBuilder:
         x2, y2 = self.apply_mat(mat, float(elem.get("EndX", "0")), float(elem.get("EndY", "0")))
         if elem.get("IsReverseHV", "false") == "true":
             x1, y1, x2, y2 = x2, y2, x1, y1
-        self.add_line_object(x1, y1, x2, y2, stroke, sw, dash, arrow)
+        self.add_line_object(x1, y1, x2, y2, stroke, sw, dash, arrow, self.line_extras(elem))
 
     def add_connectline(self, elem: ET.Element, sc: ET.Element, mat):
         stroke, sw, dash, arrow = self.line_style(elem)
-        points = elem.findall("CONTROLPOINT")
-        if len(points) >= 2:
-            p1x, p1y = self.control_point_to_local(sc, points[0])
-            p2x, p2y = self.control_point_to_local(sc, points[1])
-            x1, y1 = self.apply_mat(mat, p1x, p1y)
-            x2, y2 = self.apply_mat(mat, p2x, p2y)
-            self.add_line_object(x1, y1, x2, y2, stroke, sw, dash, arrow)
+        points = [self.apply_mat(mat, *self.control_point_to_local(sc, point))
+                  for point in elem.findall("CONTROLPOINT")]
+        if len(points) < 2:
+            self.warnings.append("CONNECTLINE skipped: control points not found")
+            return
+        if elem.get("IsReverseHV", "false") == "true":
+            # 늘 끝점→시작점 방향이 된다. 조절점이 이미 뒤집혀 있으면 그대로 둔다.
+            start = self.apply_mat(mat, float(elem.get("StartX", "0")), float(elem.get("StartY", "0")))
+            end = self.apply_mat(mat, float(elem.get("EndX", "0")), float(elem.get("EndY", "0")))
+            if ((points[-1][0] - points[0][0]) * (end[0] - start[0])
+                    + (points[-1][1] - points[0][1]) * (end[1] - start[1])) > 0:
+                points.reverse()
+        if len(points) == 2:
+            self.add_line_object(*points[0], *points[1], stroke, sw, dash, arrow, self.line_extras(elem))
+            return
+        # 꺾인 연결선(3~5)과 곡선 연결선(6~8)
+        curved = elem.get("Type", "0") in {"6", "7", "8"} and len(points) == 4
+        obj = {
+            "id": self.uid(), "type": "bezier" if curved else "polyline",
+            "points": [[round(x), round(y)] for x, y in points],
+            "stroke": stroke, "sw": round(sw, 2), "dash": dash, "arrow": arrow, "opacity": 1,
+            **self.line_extras(elem),
+        }
+        if curved:
+            obj["points"] = [obj["points"][0], obj["points"][-1]]
+            obj["controls"] = [[round(x), round(y)] for x, y in points]
+        self.objects.append(obj)
+        xs, ys = zip(*points)
+        self.update_bounds(min(xs), min(ys), max(xs), max(ys))
 
     def add_polygon(self, elem: ET.Element, mat):
-        stroke, sw, dash, _ = self.line_style(elem)
+        stroke, sw, dash, arrow = self.line_style(elem)
         fill, fill_none, fill_opacity = self.fill_style(elem)
         points = [self.apply_mat(mat, float(p.get("X", "0")), float(p.get("Y", "0"))) for p in elem.findall("POINT")]
         if len(points) < 2:
@@ -510,6 +721,9 @@ class GTreeBuilder:
             "dash": dash,
             "opacity": 1,
         }
+        obj.update(self.line_extras(elem))
+        if not closed:
+            obj["arrow"] = arrow
         if closed:
             obj["fill"] = fill
             obj["fillNone"] = fill_none
@@ -544,6 +758,7 @@ class GTreeBuilder:
             "dash": dash,
             "arrow": arrow,
             "opacity": 1,
+            **self.line_extras(elem),
         }
         self.objects.append(obj)
         xs = [p[0] for p in deduped]
@@ -551,7 +766,7 @@ class GTreeBuilder:
         self.update_bounds(min(xs), min(ys), max(xs), max(ys))
 
     def add_arc(self, elem: ET.Element, mat):
-        stroke, sw, dash, _ = self.line_style(elem)
+        stroke, sw, dash, arrow = self.line_style(elem)
         center_x = float(elem.get("CenterX", "0"))
         center_y = float(elem.get("CenterY", "0"))
         # HML ARC axis values are absolute points in the shape's local
@@ -567,12 +782,22 @@ class GTreeBuilder:
         cx, cy = self.apply_mat(mat, center_x, center_y)
         sx, sy = self.apply_mat(mat, *start_local)
         ex, ey = self.apply_mat(mat, *end_local)
-        # Axis1/Axis2 can be emitted in either horizontal/vertical order.
-        # Recover the transformed ellipse radii from both endpoint vectors.
         rx = max(1.0, abs(sx - cx), abs(ex - cx))
         ry = max(1.0, abs(sy - cy), abs(ey - cy))
         start_angle = math.degrees(math.atan2((sy - cy) / ry, (sx - cx) / rx))
         end_angle = math.degrees(math.atan2((ey - cy) / ry, (ex - cx) / rx))
+        # 한글의 호는 언제나 짧은 쪽이다. 각도는 시계방향 기준으로 정리한다.
+        if (end_angle - start_angle) % 360 > 180:
+            start_angle, end_angle = end_angle, start_angle
+        # 회전·기울임이 있어도 정확하도록 베지에 제어점을 함께 저장한다.
+        k = 4 / 3 * (math.sqrt(2) - 1)
+        curve = [
+            (sx, sy),
+            (sx + k * (ex - cx), sy + k * (ey - cy)),
+            (ex + k * (sx - cx), ey + k * (sy - cy)),
+            (ex, ey),
+        ]
+        fill, fill_none, fill_opacity = self.fill_style(elem)
         obj = {
             "id": self.uid(),
             "type": "arc",
@@ -582,28 +807,29 @@ class GTreeBuilder:
             "ry": round(ry),
             "startAngle": round(start_angle, 2),
             "endAngle": round(end_angle, 2),
+            "curve": [[round(x, 2), round(y, 2)] for x, y in curve],
+            "center": [round(cx, 2), round(cy, 2)],
+            "arcType": elem.get("Type", "Normal"),
+            "arrow": arrow,
+            "fill": fill,
+            "fillNone": fill_none,
+            "fillOpacity": fill_opacity,
             "stroke": stroke,
             "sw": round(sw, 2),
             "dash": dash,
             "opacity": 1,
+            **self.line_extras(elem),
         }
         self.objects.append(obj)
-        # Bound only the visible arc segment, not the complete source ellipse.
-        # Using the full ellipse creates large blank margins around quarter arcs.
-        sweep = (end_angle - start_angle) % 360.0
-
-        def on_sweep(angle):
-            return ((angle - start_angle) % 360.0) <= sweep + 1e-9
-
-        angles = [start_angle, end_angle]
-        angles.extend(a for a in (0.0, 90.0, 180.0, 270.0) if on_sweep(a))
         points = [
-            (
-                cx + rx * math.cos(math.radians(angle)),
-                cy + ry * math.sin(math.radians(angle)),
+            tuple(
+                (1 - t) ** 3 * a + 3 * (1 - t) ** 2 * t * b + 3 * (1 - t) * t ** 2 * c + t ** 3 * d
+                for a, b, c, d in zip(*curve)
             )
-            for angle in angles
+            for t in (n / 16 for n in range(17))
         ]
+        if obj["arcType"] in {"Pie", "Chord"}:
+            points.append((cx, cy))
         xs = [point[0] for point in points]
         ys = [point[1] for point in points]
         self.update_bounds(min(xs), min(ys), max(xs), max(ys))
@@ -635,16 +861,21 @@ class GTreeBuilder:
         tag = local_name(child.tag)
         if tag in {"SHAPEOBJECT", "SHAPECOMPONENT"}:
             return
+        if tag == "CONTAINER":
+            # 안쪽 도형의 행렬에는 바깥 묶음의 변환까지 모두 들어 있다.
+            self.consume_container(child)
+            return
 
         sc = self.get_sc(child)
         if sc is None:
+            self.warnings.append(f"Unsupported shape type skipped: {tag}")
             return
 
         mat = self.apply_shape_position(child, self.get_render_matrix(sc))
         bbox = self.transformed_bbox(sc, mat)
 
         if tag == "RECTANGLE":
-            self.add_rect(child, bbox)
+            self.add_rect(child, bbox, sc, mat)
         elif tag == "ELLIPSE":
             self.add_ellipse(child, sc, mat)
         elif tag == "LINE":
@@ -662,7 +893,7 @@ class GTreeBuilder:
         else:
             self.warnings.append(f"Unsupported shape type skipped: {tag}")
 
-    def build(self) -> dict:
+    def build(self, min_width: int = 400, min_height: int = 300) -> dict:
         if not self.objects:
             raise SystemExit("No supported drawing objects found.")
 
@@ -677,16 +908,20 @@ class GTreeBuilder:
             elif obj["type"] in {"circle", "ellipse", "arc"}:
                 obj["cx"] = round(obj["cx"] + shift_x)
                 obj["cy"] = round(obj["cy"] + shift_y)
+                if obj["type"] == "arc":
+                    obj["curve"] = [[round(x + shift_x, 2), round(y + shift_y, 2)] for x, y in obj["curve"]]
+                    obj["center"] = [round(obj["center"][0] + shift_x, 2), round(obj["center"][1] + shift_y, 2)]
             elif obj["type"] in {"polygon", "polyline", "bezier"}:
-                obj["points"] = [[round(x + shift_x), round(y + shift_y)] for x, y in obj["points"]]
+                for key in {"points", "controls"} & obj.keys():
+                    obj[key] = [[round(x + shift_x), round(y + shift_y)] for x, y in obj[key]]
             else:
                 obj["x1"] = round(obj["x1"] + shift_x)
                 obj["y1"] = round(obj["y1"] + shift_y)
                 obj["x2"] = round(obj["x2"] + shift_x)
                 obj["y2"] = round(obj["y2"] + shift_y)
 
-        cv_w = max(400, round(self.max_x - self.min_x + pad * 2))
-        cv_h = max(300, round(self.max_y - self.min_y + pad * 2))
+        cv_w = max(min_width, round(self.max_x - self.min_x + pad * 2))
+        cv_h = max(min_height, round(self.max_y - self.min_y + pad * 2))
         return {
             "version": 1,
             "appName": "KS 이미지 에디터",

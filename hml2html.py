@@ -10,7 +10,7 @@ hml2html.py - 한글(HML) → HTML 변환기
 """
 
 import xml.etree.ElementTree as ET
-import sys, re, os, base64, html, json, shutil
+import sys, re, os, base64, html, json, shutil, zlib
 from io import BytesIO
 from collections import defaultdict
 
@@ -25,7 +25,22 @@ ALIGN_MAP = {
     'Center': 'center',
     'Justify': 'justify',
     'Distribute': 'justify',
+    'DistributeSpace': 'justify',
 }
+# 묶음(CONTAINER) 없이 문서에 바로 놓일 수 있는 그리기 개체
+SHAPE_TAGS = {'LINE', 'CONNECTLINE', 'RECTANGLE', 'ELLIPSE', 'ARC', 'POLYGON', 'CURVE'}
+# CHAR 안에 자식 요소로 들어가는 특수 문자
+CHAR_CONTROLS = {'TAB': '\u2002', 'LINEBREAK': '\n', 'NBSPACE': '\u00a0',
+                 'FWSPACE': '\u3000', 'HYPHEN': '-'}
+
+
+def char_text(char_elem) -> str:
+    """CHAR 의 전체 글자. 탭·줄바꿈 등 자식 요소와 그 뒤의 글자까지 포함한다."""
+    parts = [char_elem.text or '']
+    for child in char_elem:
+        parts.append(CHAR_CONTROLS.get(child.tag, ''))
+        parts.append(child.tail or '')
+    return ''.join(parts)
 
 
 # ──────────────────────────────────────────────
@@ -34,7 +49,8 @@ ALIGN_MAP = {
 
 def hwp_script_to_latex(script: str, force_bold_math: bool = False) -> str:
     """한글 수식 편집기 스크립트를 LaTeX로 변환"""
-    s = script.strip()
+    # 한글은 U+00AD(숨은 하이픈)도 마이너스로 그리지만 브라우저는 숨긴다.
+    s = script.replace('\u00ad', '-').strip()
 
     def shrink_uppercase_subscripts(text: str) -> str:
         def repl(m):
@@ -763,16 +779,15 @@ def container_to_svg(container_elem, eq_script_map):
 
 class HmlConverter:
     def __init__(self, hml_path, render_svg=True, media_dir=None,
-                 fallback_images=None, picture_images=None):
+                 native_images=None):
         self.hml_path  = hml_path
         self.render_svg = render_svg
         # media 폴더: HTML 파일과 같은 디렉토리의 'media' 서브폴더
         self.media_dir = media_dir  # 절대 경로 (None이면 base64 embed 방식)
         self.media_counter = 0      # 미디어 파일 번호
         self.container_counter = 0
-        self.fallback_images = list(fallback_images or [])
-        self.picture_images = list(picture_images or [])
-        self.picture_counter = 0
+        self.shape_counter = 0
+        self.warnings = []
         self.media_prefix = self._build_media_prefix()
         self.tree = ET.parse(hml_path)
         self.root = self.tree.getroot()
@@ -790,7 +805,11 @@ class HmlConverter:
         self._build_eq_map()
 
         # 이미지 BinData → base64 매핑
+        # 한컴 네이티브 HTML 이 만든 이미지: 요소 → 파일
+        self.native_images = self._match_native_images(native_images or [])
+
         self.bin_images = {}
+        self.compressed_images = set()
         self._load_images()
 
         # 각주 카운터
@@ -867,6 +886,36 @@ class HmlConverter:
                 if inst_id and sc.text:
                     self.eq_script_map[inst_id] = sc.text
 
+    def _match_native_images(self, names) -> dict:
+        """네이티브 HTML 의 이미지를 문서 개체와 순서대로 짝짓는다.
+
+        수식·그림·그리기 개체가 모두 이미지로 나오고 각주 안의 것은 맨 뒤에
+        모인다. 개수나 종류가 어긋나면 엉뚱한 그림을 넣지 않도록 쓰지 않는다.
+        """
+        if not names:
+            return {}
+        body, notes = [], []
+
+        def walk(elem, out):
+            for child in elem:
+                if child.tag in SHAPE_TAGS | {'EQUATION', 'CONTAINER', 'PICTURE'}:
+                    out.append(child)
+                elif child.tag in {'FOOTNOTE', 'ENDNOTE'}:
+                    walk(child, notes)
+                else:
+                    walk(child, out)
+
+        for section in self.root.iter('SECTION'):
+            walk(section, body)
+        elems = body + notes
+        if len(elems) != len(names) or any(
+            elem.tag == 'EQUATION' and not str(name).lower().endswith('.gif')
+            for elem, name in zip(elems, names)
+        ):
+            self.warnings.append(f'한컴 이미지와 문서 개체가 맞지 않아 쓰지 않음: {len(names)}/{len(elems)}')
+            return {}
+        return dict(zip(elems, names))
+
     def _load_images(self):
         """BINDATA 태그에서 base64 이미지 추출 + BINITEM으로 포맷 매핑"""
         # BINITEM: BinData ID → Format 매핑
@@ -887,13 +936,15 @@ class HmlConverter:
                 # 줄바꿈/공백 제거 (data URI에 whitespace 있으면 브라우저가 로드 못함)
                 clean_b64 = re.sub(r'\s+', '', bd.text)
                 self.bin_images[bid] = (fmt, clean_b64)
+                if bd.get('Compress') == 'true':
+                    self.compressed_images.add(bid)
 
     # ── 단락(P) 변환 ──────────────────────────────
 
     def _get_heading_tag(self, p_elem) -> str:
         """P 태그의 CharShape Height/Bold 기반으로 제목 레벨 결정"""
         plain_text = ''.join(
-            child.text or ''
+            char_text(child)
             for text_elem in p_elem.findall('TEXT')
             for child in text_elem
             if child.tag == 'CHAR'
@@ -907,7 +958,7 @@ class HmlConverter:
         if plain_text.startswith(('○', '◦', '●', '•', '·', '■', '□', '◆', '◇')):
             return 'p'
         if any(
-            child.tag in {'EQUATION', 'TABLE', 'CONTAINER', 'PICTURE'}
+            child.tag in SHAPE_TAGS | {'EQUATION', 'TABLE', 'CONTAINER', 'PICTURE'}
             for text_elem in p_elem.findall('TEXT')
             for child in text_elem
         ):
@@ -962,6 +1013,8 @@ class HmlConverter:
         if 'class="hml-figure' in content:
             style_parts.append('margin:0.1em 0')
         style_attr = f' style="{";".join(style_parts)}"' if style_parts else ''
+        if 'class="hml-textbox"' in content:
+            tag = 'div'  # <p> 안에는 문단을 담은 글상자가 들어갈 수 없다.
 
         if tag.startswith('h'):
             return f'<{tag}{style_attr}>{content}</{tag}>\n'
@@ -1012,6 +1065,10 @@ class HmlConverter:
                 flush_text_buffer()
                 parts.append(self.picture_to_html(child))
 
+            elif tag in SHAPE_TAGS:
+                flush_text_buffer()
+                parts.append(self.shape_to_html(child))
+
         flush_text_buffer()
 
     def _collect_text_tokens(self, text_elem):
@@ -1033,13 +1090,14 @@ class HmlConverter:
             tag = child.tag
 
             if tag == 'CHAR':
-                if child.text:
+                text = char_text(child)
+                if text:
                     if script_tag:
                         yield from flush_char_buffer()
-                        rendered = self.char_to_html(child.text)
+                        rendered = self.char_to_html(text)
                         yield ('html', f'<{script_tag}>{rendered}</{script_tag}>')
                     else:
-                        char_buffer.append(child.text)
+                        char_buffer.append(text)
 
             elif tag == 'EQUATION':
                 yield from flush_char_buffer()
@@ -1069,7 +1127,11 @@ class HmlConverter:
                 yield from flush_char_buffer()
                 yield ('html', self.picture_to_html(child))
 
-            elif tag == 'FOOTNOTE':
+            elif tag in SHAPE_TAGS:
+                yield from flush_char_buffer()
+                yield ('html', self.shape_to_html(child))
+
+            elif tag in {'FOOTNOTE', 'ENDNOTE'}:
                 yield from flush_char_buffer()
                 self.footnote_counter += 1
                 fn_num = self.footnote_counter
@@ -1112,7 +1174,7 @@ class HmlConverter:
     def char_to_html(self, text: str) -> str:
         # 일반 텍스트는 HML 구조 그대로 평문으로 렌더링한다.
         # 수식 클래스 부여는 EQUATION/SCRIPT 노드에서만 처리한다.
-        return html.escape(text)
+        return html.escape(text).replace('\n', '<br>\n')
 
     def paralist_to_html(self, paralist_elem, *, cell_mode: bool = False) -> str:
         """PARALIST 내 여러 P를 HTML로"""
@@ -1144,7 +1206,7 @@ class HmlConverter:
     def _save_media(self, data_bytes: bytes, ext: str) -> str:
         """media 폴더에 파일 저장 후 상대경로 반환"""
         ext = (ext or 'png').lower().lstrip('.')
-        if ext == 'bmp':
+        if ext in {'bmp', 'dib', 'tif', 'tiff', 'wmf', 'emf', 'pcx', 'tmp'}:
             with Image.open(BytesIO(data_bytes)) as image:
                 rel_path, fpath = self._next_media_path('png')
                 image.save(fpath, format='PNG')
@@ -1163,12 +1225,9 @@ class HmlConverter:
 
     def picture_to_html(self, pic_elem) -> str:
         """PICTURE → HTML <img>"""
-        self.picture_counter += 1
-        # 한컴 HTML 내보내기가 만든 PNG/JPG는 브라우저 표시가 검증된
-        # 렌더링 결과다. HML BINDATA는 BMP/TMP 표기여도 실제 바이트가
-        # 그대로 표시되지 않는 경우가 있어 참조 이미지를 우선한다.
-        if self.media_dir and self.picture_counter <= len(self.picture_images):
-            source = self.picture_images[self.picture_counter - 1]
+        # 한컴이 만든 PNG/JPG 는 밝기·자르기 효과까지 반영된 표시용 이미지다.
+        source = self.native_images.get(pic_elem)
+        if self.media_dir and source and os.path.exists(source):
             ext = os.path.splitext(source)[1].lower() or '.png'
             if ext == '.bmp':
                 rel_path, target = self._next_media_path('png')
@@ -1190,14 +1249,22 @@ class HmlConverter:
         if not self.media_dir:
             return '<div class="img-placeholder">[이미지 파일 경로 필요]</div>\n'
 
-        img_bytes = base64.b64decode(b64)
-        rel_path = self._save_media(img_bytes, fmt)
+        try:
+            img_bytes = base64.b64decode(b64)
+            if bin_id in self.compressed_images:
+                img_bytes = zlib.decompress(img_bytes, -15)
+            rel_path = self._save_media(img_bytes, fmt)
+        except Exception as exc:
+            self.warnings.append(f'이미지 {bin_id}({fmt}) 변환 실패: {exc}')
+            return f'<div class="img-placeholder">[이미지 변환 실패: {html.escape(fmt)}]</div>\n'
         return f'<img src="{rel_path}" style="max-width:100%;">\n'
 
     def container_to_html(self, ct_elem) -> str:
         """CONTAINER → GTree(편집용) + SVG(표시용), 실패 시 한글 GIF 대체."""
         self.container_counter += 1
         index = self.container_counter
+        source = self.native_images.get(ct_elem)
+        has_fallback = bool(self.media_dir and source and os.path.exists(source))
         try:
             from hml_to_gtree import GTreeBuilder
             from gtree_to_svg import render as render_gtree_svg
@@ -1205,6 +1272,11 @@ class HmlConverter:
             builder = GTreeBuilder(sys.modules[__name__])
             builder._root = self.root
             builder.consume_container(ct_elem)
+            skipped = [w for w in builder.warnings if w.startswith('Unsupported')]
+            if skipped and has_fallback:
+                # 일부가 빠진 그림보다 한글이 그린 이미지가 낫다.
+                raise ValueError('; '.join(sorted(set(skipped))))
+            self.warnings.extend(f'그림 {index}: {w}' for w in builder.warnings)
             data = builder.build()
             svg = render_gtree_svg(data)
             if self.media_dir:
@@ -1217,8 +1289,8 @@ class HmlConverter:
                     f.write(svg)
             return f'<span class="hml-figure editable-gtree">{svg}</span>\n'
         except Exception as exc:
-            if index <= len(self.fallback_images) and self.media_dir:
-                source = self.fallback_images[index - 1]
+            self.warnings.append(f'그림 {index}: SVG 변환 실패: {exc}')
+            if has_fallback:
                 ext = os.path.splitext(source)[1] or '.gif'
                 name = f'{self.media_prefix}_graph_{index:03d}_fallback{ext}'
                 target = os.path.join(self.media_dir, name)
@@ -1230,19 +1302,54 @@ class HmlConverter:
                 )
             return f'<div class="img-placeholder">[그리기 개체 변환 실패: {html.escape(str(exc))}]</div>\n'
 
+    def shape_to_html(self, elem) -> str:
+        """묶이지 않은 도형. 글이 있는 사각형은 HTML 글상자, 나머지는 SVG."""
+        paralist = elem.find('.//DRAWTEXT/PARALIST')
+        if elem.tag == 'RECTANGLE' and paralist is not None:
+            content = self.paralist_to_html(paralist)
+            if content.strip():
+                line = elem.find('.//LINESHAPE')
+                bordered = line is not None and line.get('Style') != 'None' and line.get('Alpha') != '255'
+                border = '' if bordered else ' style="border:none"'
+                return f'<div class="hml-textbox"{border}>{content}</div>\n'
+        self.shape_counter += 1
+        index = self.shape_counter
+        try:
+            from hml_to_gtree import GTreeBuilder
+            from gtree_to_svg import render as render_gtree_svg
+
+            builder = GTreeBuilder(sys.modules[__name__])
+            builder._root = self.root
+            builder.consume_shape(elem)
+            self.warnings.extend(f'도형 {index}: {w}' for w in builder.warnings)
+            if not builder.objects:
+                return ''
+            data = builder.build(1, 1)
+            svg = render_gtree_svg(data)
+            if self.media_dir:
+                base = os.path.join(self.media_dir, f'{self.media_prefix}_shape_{index:03d}')
+                with open(base + '.gtree', 'w', encoding='utf-8') as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                with open(base + '.svg', 'w', encoding='utf-8') as f:
+                    f.write(svg)
+            return f'<span class="hml-figure editable-gtree">{svg}</span>\n'
+        except Exception as exc:
+            self.warnings.append(f'도형 {index}: SVG 변환 실패: {exc}')
+            return f'<div class="img-placeholder">[도형 변환 실패: {html.escape(str(exc))}]</div>\n'
+
     # ── 메인 변환 루프 ────────────────────────────
 
     def convert(self) -> str:
         """전체 HML → HTML 변환"""
         body_parts = []
 
-        section = self.root.find('.//SECTION')
-        if section is None:
+        sections = self.root.findall('.//SECTION')
+        if not sections:
             print("오류: SECTION을 찾을 수 없습니다.")
             return ''
 
         # 페이지 단위가 아닌 요소 단위로 순회
-        for elem in self._iter_body_elements(section):
+        for elem in (e for section in sections for e in self._iter_body_elements(section)):
             tag = elem.tag
 
             if tag == 'P':
@@ -1258,6 +1365,9 @@ class HmlConverter:
 
             elif tag == 'CONTAINER':
                 body_parts.append(self.container_to_html(elem))
+
+            elif tag in SHAPE_TAGS:
+                body_parts.append(self.shape_to_html(elem))
 
         # 각주 섹션
         if self.footnotes:
@@ -1343,6 +1453,12 @@ class HmlConverter:
     overflow-x: auto;
   }}
   .hml-figure svg {{ margin: 0 auto !important; }}
+  .hml-textbox {{
+    border: 1px solid #555;
+    padding: .4em .8em;
+    margin: .5em 0;
+    text-align: left;
+  }}
   .img-placeholder {{
     background: #f0f0f0;
     border: 1px dashed #aaa;
