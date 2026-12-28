@@ -22,6 +22,7 @@ SHAPES = {
 # 선 종류 이름은 HWPX 와 HML 이 서로 반대다: 같은 선이 HWPX 에서는 DASH,
 # 한컴 HML 에서는 Dot 으로 저장된다(한컴 HML 과 대조해 확인).
 LINE_STYLES = {"DASH": "Dot", "DOT": "Dash"}
+MAX_UNPACKED_BYTES = 500 * 1024 * 1024
 CONNECTOR_TYPES = [
     f"{shape}_{arrow}" for shape in ("STRAIGHT", "STROKE", "ARC") for arrow in ("NOARROW", "ONEWAY", "BOTH")
 ]
@@ -77,6 +78,8 @@ def boolean(value: str | None) -> str:
 class HwpxToHml:
     def __init__(self, path):
         self.archive = zipfile.ZipFile(path)
+        if sum(info.file_size for info in self.archive.infolist()) > MAX_UNPACKED_BYTES:
+            raise ValueError("HWPX 압축을 푼 크기가 너무 큽니다.")
         self.names = set(self.archive.namelist())
         self.warnings: dict[str, int] = {}
         self.items: dict[str, str] = {}

@@ -6,3 +6,6 @@ __pycache__/
 .ruff_cache/
 .venv/
 venv/
+
+# rhwp 실행 파일(75MB, https://github.com/edwardkim/rhwp)
+/rhwp/

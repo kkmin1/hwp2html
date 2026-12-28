@@ -4,6 +4,7 @@
 두 가지 경로가 있다.
   hancom : 한컴오피스 자동화로 HML 을 뽑는다(.hwp 만).
   rhwp   : rhwp 로 HWPX 를 만들고 hwpx_to_hml 로 읽는다. 한컴오피스가 필요 없다.
+  auto   : rhwp 로 해 보고 실패하면 한컴으로 다시 변환한다(기본값).
 .hwpx 입력은 언제나 어댑터로 바로 읽는다.
 """
 
@@ -13,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
@@ -21,7 +23,7 @@ from hml2html import HmlConverter
 from hwp_connectors import apply_connector_directions
 from hwpx_to_hml import convert_file
 
-ENGINES = ("hancom", "rhwp")
+ENGINES = ("auto", "rhwp", "hancom")
 
 
 def export_hwp_sources(source: Path, output_dir: Path, reference_dir: Path):
@@ -56,7 +58,7 @@ def find_rhwp() -> str:
             return str(candidate)
     found = shutil.which("rhwp")
     if not found:
-        raise SystemExit("rhwp 를 찾지 못했습니다. RHWP_EXE 환경변수나 rhwp/rhwp.exe 를 준비하세요.")
+        raise RuntimeError("rhwp 를 찾지 못했습니다. RHWP_EXE 환경변수나 rhwp/rhwp.exe 를 준비하세요.")
     return found
 
 
@@ -70,14 +72,33 @@ def export_hwpx(source: Path, target: Path) -> None:
         raise RuntimeError(f"rhwp 변환 실패(코드 {result.returncode}): {detail}")
 
 
-def convert(source: Path, output_dir: Path, engine: str = "hancom"):
+def convert(source: Path, output_dir: Path, engine: str = "auto"):
+    if engine != "auto" or source.suffix.lower() == ".hwpx":
+        return convert_with(source, output_dir, engine)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    existing = set((output_dir / "media").glob("*"))
+    try:
+        return convert_with(source, output_dir, "rhwp")
+    except Exception as exc:
+        # 실패한 변환이 새로 만든 그림이 결과에 섞이지 않게 치운다.
+        for path in set((output_dir / "media").glob("*")) - existing:
+            path.unlink(missing_ok=True)
+        reason = f"rhwp 경로 실패로 한컴을 사용함: {type(exc).__name__}: {exc}"[:600]
+        print(reason, file=sys.stderr)
+        try:
+            return convert_with(source, output_dir, "hancom", notes=[reason])
+        except Exception as hancom_exc:
+            raise RuntimeError(f"{reason} / 한컴 변환도 실패: {hancom_exc}") from hancom_exc
+
+
+def convert_with(source: Path, output_dir: Path, engine: str, notes=()):
     output_dir.mkdir(parents=True, exist_ok=True)
     media_dir = output_dir / "media"
     media_dir.mkdir(exist_ok=True)
     is_hwpx = source.suffix.lower() == ".hwpx"
     if is_hwpx:
         engine = "hwpx"
-    warnings = []
+    warnings = list(notes)
 
     # 한컴 HTML 내보내기는 브라우저 표시가 검증된 그림 이미지를 얻기 위한
     # 중간 단계일 뿐이다. 임시 폴더에서 읽고 필요한 파일만 media/로 저장한다.
@@ -129,7 +150,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path, help=".hwp 또는 .hwpx")
     parser.add_argument("-o", "--output", type=Path)
-    parser.add_argument("--engine", choices=ENGINES, default=os.environ.get("HWP2HTML_ENGINE", "hancom"))
+    parser.add_argument("--engine", choices=ENGINES, default=os.environ.get("HWP2HTML_ENGINE", "auto"))
     args = parser.parse_args()
     if args.engine not in ENGINES:
         parser.error(f"HWP2HTML_ENGINE 값이 잘못됨: {args.engine}")

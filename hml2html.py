@@ -1331,7 +1331,14 @@ class HmlConverter:
         except Exception as exc:
             self.warnings.append(f'이미지 {bin_id}({fmt}) 변환 실패: {exc}')
             return f'<div class="img-placeholder">[이미지 변환 실패: {html.escape(fmt)}]</div>\n'
-        return f'<img src="{rel_path}" style="max-width:100%;">\n'
+        # 원본 해상도가 아니라 문서에서 지정한 크기로 보여 준다(75 단위 = 1px).
+        size = pic_elem.find('.//SHAPEOBJECT/SIZE')
+        try:
+            width, height = (round(int(size.get(key)) / 75) for key in ('Width', 'Height'))
+        except (AttributeError, TypeError, ValueError):
+            width = height = 0
+        fit = f'width:{width}px;aspect-ratio:{width}/{height};' if width > 0 and height > 0 else ''
+        return f'<img src="{rel_path}" style="{fit}max-width:100%;">\n'
 
     def container_to_html(self, ct_elem) -> str:
         """CONTAINER → GTree(편집용) + SVG(표시용), 실패 시 한글 GIF 대체."""
