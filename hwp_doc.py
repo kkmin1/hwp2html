@@ -23,6 +23,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter, defaultdict
@@ -351,6 +352,12 @@ class Page:
         for node, eq in zip(find_nodes(self.tree, "Equation"), equations):
             node["eq"] = eq
             node["done"] = False
+        self.math_copies = 0                      # 쪽이 넘어갈 때 한 번 더 그려져 뺀 수식
+        for node in find_nodes(self.tree, "Equation"):
+            group = self.group_of(node) if node.get("copy") else None
+            if group:
+                group.used = True
+                self.math_copies += 1
         self.left_over = 0
         self.cells = []          # (box, 배치할 도형 목록)
         self._dots()
@@ -1407,15 +1414,30 @@ MATH_CHARS = {**{0xE000 + i: chr(65 + i) for i in range(26)}, **{0xE0E5 + i: chr
               **{0xE034 + i: "1234567890"[i] for i in range(10)}, 0xE048: "+", 0xE055: "<", 0xE056: ">"}
 
 
+GREEK = dict(zip("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon "
+                 "phi chi psi omega".split(), "αβγδεζηθικλμνξοπρστυφχψω"))
+GREEK_SHAPES = str.maketrans("ϵϕϑϱϖς", "εφθρπσ")
+
+
 def drawn_math(group):
-    """-> (숫자와 + < > 차례, 영문자 수)"""
+    """-> (숫자와 + < > 차례, 영문자 수, 그리스 글자 수)"""
     text = "".join(t.text or "" for t in group.el.iter(SVG + "text")).translate(MATH_CHARS)
-    return "".join(ch for ch in text if ch in "0123456789+<>"), Counter(ch for ch in text if ch.isascii() and ch.isalpha())
+    greek = unicodedata.normalize("NFKC", text).lower().translate(GREEK_SHAPES)
+    return ("".join(ch for ch in text if ch in "0123456789+<>"), Counter(ch for ch in text if ch.isascii() and ch.isalpha()),
+            Counter(ch for ch in greek if ch in GREEK.values()))
 
 
 def written_math(script):
     script = re.sub(r"<->|->|<-|<<|>>|<=|>=|=>|\+-|-\+", " ", script)
-    return "".join(ch for ch in script if ch in "0123456789+<>"), Counter(ch for ch in script if ch.isascii() and ch.isalpha())
+    greek = Counter()
+    for word in re.findall(r"[a-z]+", script.lower()):
+        name = word.removeprefix("var")
+        if name in GREEK:
+            greek[GREEK[name]] += 1
+        else:                                     # alphax처럼 붙여 쓴 낱말은 그려졌을 수도 있다고만 본다
+            greek.update({"?" + GREEK[g]: 1 for g in GREEK if len(g) > 3 and g in word})
+    return ("".join(ch for ch in script if ch in "0123456789+<>"), Counter(ch for ch in script if ch.isascii() and ch.isalpha()),
+            greek)
 
 
 def math_differs(written, drawn):
@@ -1423,7 +1445,31 @@ def math_differs(written, drawn):
     if drawn is None:
         return 99
     a, b = Counter(written[0]), Counter(drawn[0])
-    return sum(((a - b) + (b - a) + (drawn[1] - written[1])).values()) + (a == b and written[0] != drawn[0]) * 0.5
+    greek = sum(abs(written[2][g] - drawn[2][g]) for g in {*written[2], *drawn[2]}
+                if not g.startswith("?") and not written[2]["?" + g])
+    return sum(((a - b) + (b - a) + (drawn[1] - written[1])).values()) + greek + (a == b and written[0] != drawn[0]) * 0.5
+
+
+def mark_copies(pages, trees, svgs, count):
+    """문단이 쪽을 넘어가면 rhwp는 앞쪽의 수식을 다음 쪽 첫머리에 줄도 없이 한 번 더 그린다. 그런 자리에 copy를 단다.
+    원본보다 많이 그려진 수만큼만 있을 때 믿는다."""
+    extra, before = [], set()
+    for page, tree, svg in zip(pages, trees, svgs):
+        loose = {id(child) for column in find_nodes(tree, "Column") for child in column.get("children", [])}
+        left, seen = [s for s in svg[0] if s.el.tag == SVG + "g"], set()
+        for node in page:
+            node["copy"] = False
+            group = math_group(node["bbox"], left)
+            if group:
+                left.remove(group)
+                look = (round(node["bbox"]["w"], 1), "".join(t.text or "" for t in group.el.iter(SVG + "text")))
+                seen.add(look)
+                if id(node) in loose and look in before:
+                    extra.append(node)
+        before = seen
+    if len(extra) <= sum(map(len, pages)) - count:
+        for node in extra:
+            node["copy"] = True
 
 
 def match_equations(equations, trees, svgs):
@@ -1432,8 +1478,16 @@ def match_equations(equations, trees, svgs):
     둘 다 문서 순서이므로 크기와 글자 차이가 가장 작도록 순서를 맞춘다. 좁은 곳에서는 rhwp가 높이만 줄이므로
     높이는 가볍게 본다. y<2x와 y>2x처럼 크기가 같은 수식이 있어 글자까지 맞아야 잇는다. 짝이 없는 자리는 None이고, 그때는 rhwp가 그린 수식을 그대로 쓴다."""
     pages = [list(find_nodes(tree, "Equation")) for tree in trees]
+    mark_copies(pages, trees, svgs, len(equations))
+    pages = [[node for node in page if not node["copy"]] for page in pages]
     spots = [node["bbox"] for page in pages for node in page]
-    groups = [math_group(node["bbox"], svg[0]) for page, svg in zip(pages, svgs) for node in page]
+    groups = []
+    for page, svg in zip(pages, svgs):
+        left = [s for s in svg[0] if s.el.tag == SVG + "g"]
+        for node in page:                         # 한자리에 겹친 수식도 차례대로 하나씩 잇는다
+            groups.append(math_group(node["bbox"], left))
+            if groups[-1]:
+                left.remove(groups[-1])
     drawn = [drawn_math(g) if g else None for g in groups]
     written = [written_math(e["script"]) for e in equations]
     band, gap, far = abs(len(equations) - len(spots)) + 60, 6.0, float("inf")
@@ -1465,18 +1519,26 @@ def match_equations(equations, trees, svgs):
         else:
             j -= 1
     # 글과 떨어져 놓인 수식은 순서가 어긋난다. 크기와 글자가 맞는 스크립트가 한 가지일 때만 잇는다
-    free = set(range(len(equations))) - set(chosen)
-    for j in range(len(spots)):
-        if chosen[j] is None:
-            same = sorted(k for k in free if differ(k, j) < 0.3)
-            if len({re.sub(r"[\s`~]", "", equations[k]["script"]) for k in same}) == 1:
-                chosen[j] = same[0]
-                free.discard(same[0])
-    out, at = [], 0
-    for page in pages:
-        out.append([equations[k] if k is not None and equations[k]["html"] else None for k in chosen[at:at + len(page)]])
-        at += len(page)
-    return out
+    free, found = set(range(len(equations))) - set(chosen), True
+    while found:                                  # 하나를 이으면 남은 자리의 후보가 줄어 더 이을 수 있다
+        found = False
+        for j in range(len(spots)):
+            if chosen[j] is None:
+                same = sorted(k for k in free if differ(k, j) < 0.3)
+                if len({equations[k]["html"] for k in same}) == 1:
+                    chosen[j] = same[0]
+                    free.discard(same[0])
+                    found = True
+    # 앞뒤 수식이 맞고 그 사이에 자리와 스크립트가 하나씩만 남았으면 rhwp가 조금 다르게 그린 같은 수식이다
+    for j in range(1, len(spots) - 1):
+        if chosen[j] is None and None not in (chosen[j - 1], chosen[j + 1]) and chosen[j + 1] - chosen[j - 1] == 2:
+            k = chosen[j - 1] + 1
+            if k in free and abs(equations[k]["w"] - spots[j]["w"]) < 5 and math_differs(written[k], drawn[j]) <= 1:
+                chosen[j] = k
+                free.discard(k)
+    made = {id(node): equations[k] for node, k in zip((node for page in pages for node in page), chosen)
+            if k is not None and equations[k]["html"]}
+    return [[made.get(id(node)) for node in find_nodes(tree, "Equation")] for tree in trees]
 
 
 def katex_js():
@@ -1530,7 +1592,7 @@ def check_loss(sections, equations, text, made):
     return {"text": {"source": sum(source.values()), "missing": missing, "examples": lost[:10],
                      "special_missing": made["lost_marks"]},
             "equations": {"source": len(equations), "missing": max(0, len(equations) - len(set(made["math"])) - made["math_drawn"]),
-                          "as_drawing": made["math_drawn"]},
+                          "as_drawing": made["math_drawn"], "copies_removed": made["math_copies"]},
             "tables": {"source": count["tbl"], "result": made["tables"], "missing": max(0, count["tbl"] - made["tables"])},
             "images": {"source": count["pic"], "result": made["images"], "missing": max(0, count["pic"] - made["images"])},
             "objects": made["objects"],
@@ -1632,13 +1694,14 @@ def convert(source, output, media=None):
             saved, object_warnings = read_objects(source, hwpx, layouts, media, work)
         except Exception as exc:                          # 본문 변환은 계속한다
             saved, object_warnings = {}, [f"그리기 개체를 따로 읽지 못했어요: {exc}"]
-        made = {"math": [], "math_drawn": 0, "lost_marks": 0, "dropped": Counter(), "objects": count_objects(sections, layouts)}
+        made = {"math": [], "math_drawn": 0, "math_copies": 0, "lost_marks": 0, "dropped": Counter(), "objects": count_objects(sections, layouts)}
         for number, (svg, tree, own) in enumerate(zip(drawings, layouts, match_equations(equations, layouts, drawings)), 1):
             page = Page(number, svg, tree, fonts, rotations, own)
             pages.append(page.render())
             left_over += page.left_over
             made["math"] += page.math_used
             made["math_drawn"] += page.math_drawn
+            made["math_copies"] += page.math_copies
             made["lost_marks"] += page.lost_marks
             made["dropped"] += page.dropped
         body, classes = share_styles("\n".join(pages))
