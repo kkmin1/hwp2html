@@ -346,6 +346,7 @@ class Page:
         self.shapes, self.chars, self.defs, self.dropped = svg
         self.equations = equations                # 이 쪽의 Equation 노드 순서대로 [수식 또는 None]
         self.math_used, self.math_drawn = [], 0
+        self.snapped = 0                          # 끝을 바로잡은 표 선
         self.lost_marks = 0                       # 글자로도 도형으로도 나오지 않은 한글 전용 문자
         for node, eq in zip(find_nodes(self.tree, "Equation"), equations):
             node["eq"] = eq
@@ -611,6 +612,7 @@ class Page:
                 if (r, k) not in grid:
                     placed[r].append((k, k + 1, r + 1, None))
 
+        self.snap_lines(node, cells, xs)
         rows, outer = [], [0, 0]                   # outer: 표 위·아래 바깥 테두리 굵기
         for r in range(len(ys) - 1):
             tds = []
@@ -632,6 +634,37 @@ class Page:
                 tds.append((f'<td{attrs}{f" style={chr(34)}{style}{chr(34)}" if style else ""}>', inner))
             rows.append((ys[r + 1] - ys[r], tds))
         return TableOut(xs, rows, outer)
+
+    def snap_lines(self, node, cells, xs):
+        """rhwp는 합친 칸만 있는 줄의 열 폭을 똑같이 나눠, 그 칸의 가로선을 엉뚱한 곳에서 끊는다.
+        등분한 자리에 정확히 걸린 선 끝만 실제 열 위치로 옮긴다."""
+        starts = {}
+        for c in cells:
+            if c.get("col") is not None:
+                starts.setdefault(c["col"], c["bbox"]["x"])
+        starts[node.get("cols", 0)] = xs[-1]
+        for c in cells:
+            x, y, w, h = (c["bbox"][k] for k in "xywh")
+            last = next((k for k, v in sorted(starts.items()) if k > c.get("col", 0) and abs(v - x - w) < 1.2), None)
+            if last is None or last - c.get("col", 0) < 2:
+                continue
+            count = last - c["col"]
+            for s in self.lines:
+                a, b = _f(s.el, "x1"), _f(s.el, "x2")
+                level = _f(s.el, "y1")
+                if level != _f(s.el, "y2") or min(abs(level - y), abs(level - y - h)) > 1 or a < x - 1 or b > x + w + 1:
+                    continue
+                ends = [a, b]
+                for i, end in enumerate(ends):
+                    k = round((end - x) / (w / count))
+                    if 0 < k < count and abs(end - x - k * w / count) < 0.6 and min(abs(end - v) for v in xs) > 1.5 \
+                            and c["col"] + k in starts:
+                        ends[i] = starts[c["col"] + k]
+                if ends != [a, b] and ends[1] - ends[0] > 1:
+                    s.el.set("x1", str(ends[0]))
+                    s.el.set("x2", str(ends[1]))
+                    s.box = _box(s.el)
+                    self.snapped += 1
 
     def decorate(self, box):
         """칸을 둘러싼 SVG 선·배경을 CSS 테두리·배경으로 바꾼다."""
