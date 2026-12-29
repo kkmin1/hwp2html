@@ -2,8 +2,9 @@
 
 글은 <p>, 표는 <table>, 사진은 <img>로 만들고 선·도형만 작은 <svg>로 넣는다.
 쪽·줄·칸의 위치는 rhwp가 계산한 배치를 쓰므로 한글 프로그램이 필요 없다.
+수식은 원본 수식 스크립트를 KaTeX로 그리고, 끝나면 원본과 결과를 견줘 빠진 것을 알린다.
 
-    python hwp_doc.py 문서.hwpx [-o 결과.html]
+    python hwp_doc.py 문서.hwpx [-o 결과.html] [--report 보고서.json]
 """
 import argparse
 import base64
@@ -14,6 +15,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -23,9 +25,12 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from hml2html import hwp_script_to_latex
 from hwp2html import find_rhwp
 
 SVG = "{http://www.w3.org/2000/svg}"
+KATEX = Path(__file__).resolve().parent / "katex"
+MATH = ("수식",)                    # 줄 안에서 수식 자리를 나타내는 모양
 HREF = "{http://www.w3.org/1999/xlink}href"
 ET.register_namespace("", "http://www.w3.org/2000/svg")
 
@@ -186,9 +191,31 @@ def _f(el, name, default=0.0):
     return float(el.get(name, default))
 
 
+GROUP_MOVE = re.compile(r"translate\(([-\d.e]+),([-\d.e]+)\)(?:\s*scale\(([-\d.e]+)(?:,([-\d.e]+))?\))?$")
+
+
 def _box(el):
     tag = el.tag.replace(SVG, "")
     pad = _f(el, "stroke-width") / 2 if el.get("stroke", "none") != "none" else 0
+    if tag == "g":                            # 수식 등: translate(x,y) scale(a,b) 안에 상대 좌표로 그린 묶음
+        move = GROUP_MOVE.match(el.get("transform", ""))
+        if not move:
+            return None
+        x, y, sx, sy = float(move[1]), float(move[2]), float(move[3] or 1), float(move[4] or move[3] or 1)
+        parts = []
+        for child in el:
+            shift = re.match(r"matrix\(([^)]*)\)", child.get("transform", ""))
+            if child.tag == SVG + "text":
+                size = _f(child, "font-size")
+                e, f = ([float(v) for v in re.split(r"[ ,]+", shift[1].strip())][4:] if shift else (0.0, 0.0))
+                parts.append((_f(child, "x") + e, _f(child, "y") + f - size, _f(child, "x") + e + size, _f(child, "y") + f + size * 0.3))
+            else:
+                parts.append(_box(child))
+        parts = [b for b in parts if b]
+        if not parts:
+            return (x, y, x, y)
+        return (x + sx * min(b[0] for b in parts), y + sy * min(b[1] for b in parts),
+                x + sx * max(b[2] for b in parts), y + sy * max(b[3] for b in parts))
     if tag in ("rect", "image", "svg"):
         x, y = _f(el, "x"), _f(el, "y")
         box = (x, y, x + _f(el, "width"), y + _f(el, "height"))
@@ -219,8 +246,8 @@ def _box(el):
 
 
 def read_svg(path):
-    """-> (도형 Item 목록, 글자 Item 목록, {id: defs 요소})"""
-    shapes, chars, defs, order = [], [], {}, 0
+    """-> (도형 Item 목록, 글자 Item 목록, {id: defs 요소}, 읽지 못한 요소 수)"""
+    shapes, chars, defs, order, dropped = [], [], {}, 0, Counter()
 
     def walk(el):
         nonlocal order
@@ -259,18 +286,25 @@ def read_svg(path):
         box = _box(el)
         if box:
             shapes.append(Item(el, box, order))
+        elif tag not in ("title", "desc", "metadata"):
+            dropped[tag] += 1
 
     for child in ET.parse(path).getroot():
         walk(child)
-    return shapes, chars, defs
+    return shapes, chars, defs, dropped
 
 
 # ───────────────────────── 쪽 만들기 ─────────────────────────
 class Page:
-    def __init__(self, number, svg, tree, fonts, rotations):
+    def __init__(self, number, svg, tree, fonts, rotations, equations=()):
         self.number, self.fonts, self.rotations = number, fonts, rotations
-        self.tree = json.loads(Path(tree).read_text(encoding="utf-8"))
-        self.shapes, self.chars, self.defs = read_svg(svg)
+        self.tree = tree
+        self.shapes, self.chars, self.defs, self.dropped = svg
+        self.equations = equations                # 이 쪽의 Equation 노드 순서대로 [수식 또는 None]
+        self.math_used, self.math_drawn = [], 0
+        for node, eq in zip(find_nodes(self.tree, "Equation"), equations):
+            node["eq"] = eq
+            node["done"] = False
         self.left_over = 0
         self.cells = []          # (box, 배치할 도형 목록)
         self._dots()
@@ -280,7 +314,7 @@ class Page:
 
     def _dots(self):
         """가운뎃점은 투명 글자 + 원으로 나온다. 글자를 보이게 하고 원은 뺀다."""
-        circles = [s for s in self.shapes if s.el.tag == SVG + "circle"]
+        circles = [s for s in self.shapes if s.el.tag in (SVG + "circle", SVG + "ellipse")]
         for item in self.chars:
             if item.el.get("fill-opacity") != "0":
                 continue
@@ -291,6 +325,21 @@ class Page:
                 near[0].used = True
                 chain, size, bold, scale = item.style[:4]
                 item.x = _f(near[0].el, "cx") - self.fonts.pick(chain, bold, scale, "·")[1] * size / 2
+
+    # ── 수식 ──
+    def group_of(self, node):
+        return math_group(node["bbox"], self.shapes)
+
+    def math(self, node, extra=""):
+        """수식 노드 -> <span class=q>. 폭 w, 높이 0인 자리에 기준선을 맞춰 놓는다."""
+        eq, group = node["eq"], self.group_of(node)
+        if group:
+            group.used = True
+        node["done"] = True
+        self.math_used.append(eq["index"])
+        color = f";color:{eq['color']}" if eq["color"].lower() not in ("#000000", "") else ""
+        return (f'<span class="q" data-w="{n(node["bbox"]["w"])}" style="width:{n(node["bbox"]["w"])}px{extra}">'
+                f'<span class="e" style="font-size:{n(eq["size"])}px{color}"><i></i>\x01{eq["index"]}\x02</span></span>')
 
     # ── 글 ──
     def take(self, run):
@@ -321,6 +370,10 @@ class Page:
         """한 줄 -> <span class=l>. 글자 좌표에 맞춰 자간을 정한다."""
         glyphs, spaces = [], 0      # [글자, x, y, style] / 공백은 x=None
         for run in node.get("children", []):
+            if run["type"] == "Equation" and run.get("eq"):
+                b = run["bbox"]
+                glyphs.append([run, b["x"], b["y"] + b["h"] * run["eq"]["base"], MATH])
+                continue
             if run["type"] != "TextRun":
                 continue
             items = self.take(run)
@@ -339,17 +392,29 @@ class Page:
             glyphs.pop(0)
         if not any(g[3] for g in glyphs):
             return None
-        for i, g in enumerate(glyphs):
+        for g in glyphs:                          # 한글은 이 글자도 가운뎃점으로 그린다
+            if g[0] == "\u2024":
+                g[0] = "·"
+        words = [g for g in glyphs if g[3] and g[3] is not MATH]
+        if not words:                             # 수식만 있는 줄
+            glyphs = [g for g in glyphs if g[3]]
+        last = words[0] if words else None
+        for g in glyphs:
             if g[3] is None:
-                g[2], g[3] = glyphs[i - 1][2], glyphs[i - 1][3]
-        baselines = [g[2] for g in glyphs]
+                g[2], g[3] = last[2], last[3]
+            elif g[3] is not MATH:
+                last = g
+        baselines = [g[2] for g in words or glyphs]
         base = max(set(baselines), key=baselines.count)
 
         # 같은 모양끼리 묶는다
         groups = []
         for ch, x, y, style in glyphs:
+            if style is MATH:
+                groups.append(((None, None, y, MATH), [(ch, x, ch["bbox"]["w"])]))
+                continue
             chain, size, bold, scale, *_ = style
-            face, advance, fake = self.fonts.pick(chain, bold, scale, "·" if ch == "\u2024" else ch)
+            face, advance, fake = self.fonts.pick(chain, bold, scale, ch)
             key = (face, fake, y, style)
             if not groups or groups[-1][0] != key:
                 groups.append((key, []))
@@ -358,12 +423,22 @@ class Page:
         end = node["bbox"]["x"] + node["bbox"]["w"]
         out, cursor, at = [], left, 0
         for gi, (key, items) in enumerate(groups):
+            if key[3] is MATH:
+                found, x, w = items[0]
+                extra = f";margin-left:{n(x - cursor)}px" if abs(x - cursor) >= 0.15 else ""
+                if abs(key[2] - base) > 0.05:
+                    extra += f";vertical-align:{n(base - key[2])}px"
+                out.append((None, self.math(found, extra)))
+                cursor = x + w
+                at += 1
+                continue
             face, fake, y, (chain, size, bold, scale, fill, stroke, italic) = key
             start = items[0][1] if items[0][1] is not None else cursor
             deltas, gaps = [], []
             for i, (ch, x, adv) in enumerate(items):
                 following = flat[at + i + 1] if at + i + 1 < len(flat) else None
-                if ch != " " and x is not None and following and following[0] != " " and following[1] is not None:
+                if ch != " " and x is not None and following and following[0] != " " \
+                        and following[1] is not None and isinstance(following[0], str):
                     deltas.append(following[1] - x - adv)
             spacing = statistics.median(deltas) if deltas else 0
             if abs(spacing) < 0.02 or abs(spacing) > size * 0.6:
@@ -411,7 +486,7 @@ class Page:
                 cursor += adv + spacing + (word if ch == " " else 0)
             emit(shift, text)
             at += len(items)
-        inner = "".join(f'<span style="{css}">{html.escape(text)}</span>' for css, text in out)
+        inner = "".join(text if css is None else f'<span style="{css}">{html.escape(text)}</span>' for css, text in out)
         top = node["bbox"]["y"]
         return f'<span class="l" style="height:{n(height)}px;line-height:{n(2 * (base - top))}px">{inner}</span>'
 
@@ -597,6 +672,7 @@ class Page:
             x1, y1 = max(i.box[2] for i in cluster) + 1, max(i.box[3] for i in cluster) + 1
             body, needed = [], {}
             for i in cluster:
+                self.svg_fonts(i.el)
                 text = to_svg(i.el)
                 for ref in re.findall(r"url\(#([^)]+)\)", text):
                     if ref in self.defs:
@@ -625,6 +701,15 @@ class Page:
             cluster.append(item)
         flush()
         return "".join(out)
+
+    def svg_fonts(self, el):
+        """도형 안에 그대로 남는 글자도 문서에 넣은 글꼴을 쓰게 한다."""
+        for text in el.iter(SVG + "text"):
+            if text.text and text.text.strip() and not text.get("done"):
+                bold = text.get("font-weight") == "bold"
+                faces = [self.fonts.pick(text.get("font-family", ""), bold, 1.0, ch)[0] for ch in text.text if not ch.isspace()]
+                text.set("font-family", ",".join(dict.fromkeys(faces)))
+                text.set("done", "1")
 
     def image(self, item, origin, level):
         el = item.el
@@ -673,6 +758,14 @@ class Page:
                 b = node["bbox"]
                 boxes.append((b, self.flow([node], b["x"], b["y"], b["w"])))
 
+        placed = []                                   # 줄 밖에 떠 있는 수식
+        for node in find_nodes(self.tree, "Equation"):
+            if node.get("eq") and not node["done"]:
+                b = node["bbox"]
+                placed.append(f'<div class="x" style="left:{n(b["x"])}px;top:{n(b["y"] + b["h"] * node["eq"]["base"])}px;'
+                              f'font-size:0;line-height:0">{self.math(node)}</div>')
+        self.math_drawn = sum(1 for s in self.shapes if not s.used and s.el.tag == SVG + "g")
+
         # 쪽 바탕과 같은 흰 사각형은 뺀다
         rest = [s for s in self.shapes if not s.used and not (
             s.el.tag == SVG + "rect" and s.el.get("fill") == "#ffffff" and s.el.get("stroke", "none") == "none"
@@ -693,6 +786,7 @@ class Page:
         for b, body in boxes:
             if body:
                 out.append(f'<div class="b" style="left:{n(b["x"])}px;top:{n(b["y"])}px;width:{n(b["w"])}px">{self.join(body)}</div>')
+        out.extend(placed)
         loose = []                                    # 배치 트리에 없는 글자(쪽 번호 등)
         for c in self.chars:
             if c.used or not c.text.strip():
@@ -784,27 +878,32 @@ def simple_gradient(el):
 
 
 def to_svg(el):
-    text = ET.tostring(el, encoding="unicode")
+    text = ET.tostring(el, encoding="unicode").replace(' done="1"', "")
     text = re.sub(r'\s+xmlns(:\w+)?="[^"]*"', "", text)
     text = re.sub(r"\d+\.\d{3,}", lambda m: n(float(m[0])), text)
     return re.sub(r">\s+<", "><", text).strip()
 
 
-def read_rotations(source, work):
-    """HWPX에서 기울어진 그림의 [rhwp가 그린 폭·높이, 실제 폭·높이, 각도]를 읽는다."""
+def read_source(source, work):
+    """원본의 구역·바탕쪽 XML을 순서대로 읽는다. HWP는 HWPX로 바꿔 읽는다."""
     if source.suffix.lower() != ".hwpx":
         target = Path(work) / "source.hwpx"
-        subprocess.run([find_rhwp(), "export-hwpx", str(source), "-o", str(target)], capture_output=True)
+        result = subprocess.run([find_rhwp(), "export-hwpx", str(source), str(target)],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if result.returncode or not target.exists():
+            raise RuntimeError(f"rhwp export-hwpx 실패: {result.stderr.strip()[-300:]}")
         source = target
+    with zipfile.ZipFile(source) as archive:
+        names = [(m[1], int(m[2]), name) for name in archive.namelist()
+                 if (m := re.search(r"Contents/(section|masterpage)(\d+)\.xml$", name))]
+        return [(kind, ET.fromstring(archive.read(name))) for kind, _, name in sorted(names, key=lambda t: (t[0] != "section", t[1]))]
+
+
+def read_rotations(sections):
+    """기울어진 그림의 [rhwp가 그린 폭·높이, 실제 폭·높이, 각도]를 읽는다."""
     result = []
-    try:
-        archive = zipfile.ZipFile(source)
-    except (OSError, zipfile.BadZipFile):
-        return result
-    for name in archive.namelist():
-        if not re.search(r"Contents/(section|masterpage)\d+\.xml$", name):
-            continue
-        for pic in ET.fromstring(archive.read(name)).iter():
+    for _, root in sections:
+        for pic in root.iter():
             if not pic.tag.endswith("}pic"):
                 continue
             part = {child.tag.split("}")[1]: child for child in pic}
@@ -822,6 +921,205 @@ def read_rotations(source, work):
             result.append((abs(a * w + b * h), abs(c * w + d * h), math.hypot(a, c) * w, math.hypot(b, d) * h,
                            math.degrees(math.atan2(c, a))))
     return result
+
+
+def find_nodes(node, kind):
+    """배치 트리에서 kind 노드를 나온 순서대로"""
+    if node["type"] == kind:
+        yield node
+    for child in node.get("children", []):
+        yield from find_nodes(child, kind)
+
+
+# ───────────────────────── 수식 ─────────────────────────
+WORDS = {"THEREFORE": "∴", "BECAUSE": "∵", "LRARROW": "⇔", "DELTA": "Δ", "LSLANT": "⩽", "GSLANT": "⩾", "BULLET": "∙"}
+
+
+def to_latex(script):
+    """hml2html의 변환기가 놓치는 낱말만 먼저 기호로 바꾼다."""
+    script = re.sub(r"(?<![A-Za-z])(" + "|".join(WORDS) + r")(?![A-Za-z])", lambda m: f" {WORDS[m[1]]} ", script)
+    script = script.replace("!=", " ≠ ").replace("==", " ≡ ")
+    latex = hwp_script_to_latex(re.sub(r"\brm\s+bold\b", "bold", script))
+    return re.sub(r"(?<![\\A-Za-z])bold(?=[\s{\\])", r"\\boldsymbol ", latex)
+
+
+def read_equations(sections):
+    """원본 수식을 문서 순서대로 읽고 KaTeX HTML을 붙인다. 그리지 못하면 html이 None."""
+    result = []
+    for _, root in sections:
+        for el in root.iter():
+            if not el.tag.endswith("}equation"):
+                continue
+            part = {child.tag.split("}")[1]: child for child in el}
+            size = part.get("sz")
+            script = (part["script"].text or "") if "script" in part else ""
+            result.append({"index": len(result), "script": script,
+                           "w": float(size.get("width", 0)) / 75 if size is not None else 0,
+                           "h": float(size.get("height", 0)) / 75 if size is not None else 0,
+                           "size": float(el.get("baseUnit", 1000)) / 75, "base": float(el.get("baseLine", 66)) / 100,
+                           "color": el.get("textColor", "#000000"), "html": None})
+    node = shutil.which("node") or shutil.which("node", path=r"C:\Program Files\nodejs")
+    if not result or not node:
+        return result
+    latex = []
+    for eq in result:
+        try:
+            latex.append(to_latex(eq["script"]))
+        except Exception:
+            latex.append("\\undefined")               # KaTeX가 거부하므로 원래 그림으로 남는다
+    done = subprocess.run([node, str(KATEX / "render.js")], input=json.dumps(latex), capture_output=True,
+                          text=True, encoding="utf-8")
+    if done.returncode == 0:
+        for eq, made in zip(result, json.loads(done.stdout)):
+            eq["html"] = made if eq["script"].strip() else None
+    return result
+
+
+def math_group(b, shapes):
+    """수식 자리 b에 rhwp가 그린 SVG 묶음"""
+    for s in shapes:
+        if s.used or s.el.tag != SVG + "g":
+            continue
+        move = GROUP_MOVE.match(s.el.get("transform", ""))
+        if move and abs(float(move[1]) - b["x"]) < 0.2 and abs(float(move[2]) - b["y"]) < 0.2:
+            return s
+    return None
+
+
+# rhwp가 그린 수식의 한컴 수식 글꼴 글자 -> 보통 글자
+MATH_CHARS = {**{0xE000 + i: chr(65 + i) for i in range(26)}, **{0xE0E5 + i: chr(97 + i) for i in range(26)},
+              **{0xE034 + i: "1234567890"[i] for i in range(10)}, 0xE048: "+", 0xE055: "<", 0xE056: ">"}
+
+
+def drawn_math(group):
+    """-> (숫자와 + < > 차례, 영문자 수)"""
+    text = "".join(t.text or "" for t in group.el.iter(SVG + "text")).translate(MATH_CHARS)
+    return "".join(ch for ch in text if ch in "0123456789+<>"), Counter(ch for ch in text if ch.isascii() and ch.isalpha())
+
+
+def written_math(script):
+    script = re.sub(r"<->|->|<-|<<|>>|<=|>=|=>", " ", script)
+    return "".join(ch for ch in script if ch in "0123456789+<>"), Counter(ch for ch in script if ch.isascii() and ch.isalpha())
+
+
+def math_differs(written, drawn):
+    """원본 스크립트와 그려진 글자의 차이. 명령 낱말의 글자는 그려지지 않으므로 영문자는 모자란 것만 센다."""
+    if drawn is None:
+        return 99
+    a, b = Counter(written[0]), Counter(drawn[0])
+    return sum(((a - b) + (b - a) + (drawn[1] - written[1])).values()) + (a == b and written[0] != drawn[0]) * 0.5
+
+
+def match_equations(equations, trees, svgs):
+    """배치 트리의 수식 자리마다 원본 수식을 짝짓는다. -> 쪽마다 [수식 또는 None]
+
+    둘 다 문서 순서이므로 크기와 글자 차이가 가장 작도록 순서를 맞춘다. 좁은 곳에서는 rhwp가 높이만 줄이므로
+    높이는 가볍게 본다. y<2x와 y>2x처럼 크기가 같은 수식이 있어 글자까지 맞아야 잇는다. 짝이 없는 자리는 None이고, 그때는 rhwp가 그린 수식을 그대로 쓴다."""
+    pages = [list(find_nodes(tree, "Equation")) for tree in trees]
+    spots = [node["bbox"] for page in pages for node in page]
+    groups = [math_group(node["bbox"], svg[0]) for page, svg in zip(pages, svgs) for node in page]
+    drawn = [drawn_math(g) if g else None for g in groups]
+    written = [written_math(e["script"]) for e in equations]
+    band, gap, far = abs(len(equations) - len(spots)) + 60, 6.0, float("inf")
+
+    def differ(i, j):
+        e, b = equations[i], spots[j]
+        return abs(e["w"] - b["w"]) + 0.3 * abs(e["h"] - b["h"]) + 3 * math_differs(written[i], drawn[j])
+
+    # 띠 안에서만 계산하는 최소 편집 거리
+    previous, steps = {j: j * gap for j in range(min(band, len(spots)) + 1)}, []
+    for i in range(1, len(equations) + 1):
+        row, step = {}, {}
+        for j in range(max(0, i - band), min(len(spots), i + band) + 1):
+            options = [(previous.get(j, far) + gap, 1), (row.get(j - 1, far) + gap, 2)]
+            if j:
+                options.append((previous.get(j - 1, far) + min(differ(i - 1, j - 1), 100), 0))
+            row[j], step[j] = min(options)
+        steps.append(step)
+        previous = row
+    chosen, i, j = [None] * len(spots), len(equations), len(spots)
+    while i and j:
+        move = steps[i - 1][j]
+        if move == 0:
+            i, j = i - 1, j - 1
+            if abs(equations[i]["w"] - spots[j]["w"]) < 2 and math_differs(written[i], drawn[j]) < 1:
+                chosen[j] = i
+        elif move == 1:
+            i -= 1
+        else:
+            j -= 1
+    # 글과 떨어져 놓인 수식은 순서가 어긋난다. 크기와 글자가 맞는 스크립트가 한 가지일 때만 잇는다
+    free = set(range(len(equations))) - set(chosen)
+    for j in range(len(spots)):
+        if chosen[j] is None:
+            same = sorted(k for k in free if differ(k, j) < 0.3)
+            if len({re.sub(r"[\s`~]", "", equations[k]["script"]) for k in same}) == 1:
+                chosen[j] = same[0]
+                free.discard(same[0])
+    out, at = [], 0
+    for page in pages:
+        out.append([equations[k] if k is not None and equations[k]["html"] else None for k in chosen[at:at + len(page)]])
+        at += len(page)
+    return out
+
+
+def katex_css():
+    text = (KATEX / "katex.min.css").read_text(encoding="utf-8")
+
+    def embed(match):
+        data = base64.b64encode((KATEX / "fonts" / match[1]).read_bytes()).decode()
+        return f'src:url(data:font/woff2;base64,{data}) format("woff2")'
+
+    return re.sub(r'src:url\(fonts/([\w-]+\.woff2)\) format\("woff2"\)[^;}]*', embed, text)
+
+
+# ───────────────────────── 빠진 것 찾기 ─────────────────────────
+def squeeze(text):
+    """견줄 글자만 남긴다. 사용자 정의 영역 글자는 rhwp가 다른 글자로 바꾸므로 뺀다."""
+    return "".join("·" if ch == "\u2024" else ch for ch in text if not ch.isspace() and not 0xE000 <= ord(ch) < 0xF900
+                   and ord(ch) < 0xF0000 and ch not in "\u200b\ufeff\u00ad")
+
+
+def check_loss(sections, equations, text, made):
+    """원본과 결과의 글자·수식·표·그림을 견준다."""
+    source, paragraphs, count = Counter(), [], Counter()
+    for kind, root in sections:
+        for el in root.iter():
+            tag = el.tag.split("}")[-1]
+            if kind == "section" and tag in ("tbl", "pic"):
+                count[tag] += 1
+            if tag == "p" and kind == "section":
+                own = squeeze("".join("".join(t.itertext()) for run in el for t in run if t.tag.endswith("}t")))
+                if own:
+                    paragraphs.append(own)
+                    source.update(own)
+    # <p>만 끊어 읽는다. 쪽이 나뉘면 사이에 다른 글이 끼므로 조각 단위로 찾는다
+    shown = squeeze(text)
+    missing = sum((source - Counter(shown)).values())
+    lost = []
+    if missing:
+        for own in paragraphs:
+            pieces = [own[i:i + 12] for i in range(0, len(own), 12)]
+            if not any(piece in shown for piece in pieces):
+                lost.append(own[:60])
+    return {"text": {"source": sum(source.values()), "missing": missing, "examples": lost[:10]},
+            "equations": {"source": len(equations), "missing": max(0, len(equations) - len(set(made["math"])) - made["math_drawn"]),
+                          "as_drawing": made["math_drawn"]},
+            "tables": {"source": count["tbl"], "result": made["tables"], "missing": max(0, count["tbl"] - made["tables"])},
+            "images": {"source": count["pic"], "result": made["images"], "missing": max(0, count["pic"] - made["images"])},
+            "unread_elements": dict(made["dropped"])}
+
+
+def loss_lines(report):
+    """보고서에서 사람이 볼 문제만 한 줄씩"""
+    names = {"text": "글자", "equations": "수식", "tables": "표", "images": "그림"}
+    lines = [f"{names[key]} {report[key]['source']}개 중 {report[key]['missing']}개가 빠졌어요"
+             for key in names if report[key]["missing"] > 0]
+    if report["equations"]["as_drawing"]:
+        lines.append(f"수식 {report['equations']['as_drawing']}개는 글자가 아닌 그림으로 넣었어요")
+    if report["unread_elements"]:
+        lines.append(f"읽지 못한 도형 {sum(report['unread_elements'].values())}개가 빠졌어요")
+    return lines
 
 
 def share_styles(text):
@@ -852,10 +1150,24 @@ table{position:relative;border-collapse:collapse;table-layout:fixed;border-spaci
 td{padding:0;vertical-align:top}
 .c{position:relative;height:0}
 .x{white-space:pre}
+.q{display:inline-block;position:relative;height:0;vertical-align:baseline;white-space:nowrap}
+.e{position:absolute;left:0;top:-200px;display:flex;align-items:baseline;transform-origin:0 0}
+.e i{display:block;width:0;height:200px;flex:none}.e .katex{font-size:1em}
+.e .katex .arraycolsep{width:.12em!important}
 @media print{body{background:none}.page{margin:0;break-after:page}}"""
 
 
+# 글꼴이 달라 생기는 폭 차이를 원본 수식의 폭에 맞춘다
+FIT = """<script>
+(function(){function fit(){document.querySelectorAll(".q").forEach(function(q){
+var e=q.firstChild,w=e.offsetWidth,r=w?q.dataset.w/w:1;if(Math.abs(r-1)>.01)e.style.transform="scaleX("+Math.max(.5,Math.min(1.6,r))+")"})}
+document.fonts?document.fonts.ready.then(fit):fit()})()
+</script>
+"""
+
+
 def convert(source, output):
+    """-> 보고서(쪽 수와 빠진 것)"""
     source, output = Path(source).resolve(), Path(output)
     with tempfile.TemporaryDirectory() as work:
         for command, folder in (("export-svg", "svg"), ("export-render-tree", "tree")):
@@ -867,30 +1179,48 @@ def convert(source, output):
         if not svgs or len(svgs) != len(trees):
             raise RuntimeError(f"쪽 수가 맞지 않습니다: {len(svgs)} / {len(trees)}")
         fonts, pages, left_over = Fonts(), [], 0
-        rotations = read_rotations(source, work)
-        for number, (svg, tree) in enumerate(zip(svgs, trees), 1):
-            page = Page(number, svg, tree, fonts, rotations)
+        sections = read_source(source, work)
+        rotations, equations = read_rotations(sections), read_equations(sections)
+        layouts = [json.loads(tree.read_text(encoding="utf-8")) for tree in trees]
+        drawings = [read_svg(svg) for svg in svgs]
+        made = {"math": [], "math_drawn": 0, "dropped": Counter()}
+        for number, (svg, tree, own) in enumerate(zip(drawings, layouts, match_equations(equations, layouts, drawings)), 1):
+            page = Page(number, svg, tree, fonts, rotations, own)
             pages.append(page.render())
             left_over += page.left_over
+            made["math"] += page.math_used
+            made["math_drawn"] += page.math_drawn
+            made["dropped"] += page.dropped
         body, classes = share_styles("\n".join(pages))
+        made["tables"], made["images"] = body.count("<table"), body.count("<img")
+        text = html.unescape(re.sub(r"<[^>]*>|\x01\d+\x02", "", body))
+        report = {"engine": "hwp_doc", "pages": len(pages), "loose_chars": left_over,
+                  **check_loss(sections, equations, text, made)}
+        report["warnings"] = loss_lines(report)
+        body = re.sub(r"\x01(\d+)\x02", lambda m: equations[int(m[1])]["html"], body)
+        math_css, fit = (f"<style>\n{katex_css()}\n</style>\n", FIT) if made["math"] else ("", "")
         size = re.search(r'style="width:([\d.]+)px;height:([\d.]+)px"', pages[0])
         output.write_text(f'<!DOCTYPE html>\n<html lang="ko"><head><meta charset="utf-8">'
                           f'<meta name="viewport" content="width=device-width,initial-scale=1">\n'
-                          f"<title>{html.escape(source.stem)}</title>\n<style>\n{STYLE}\n"
+                          f"<title>{html.escape(source.stem)}</title>\n{math_css}<style>\n{STYLE}\n"
                           f"@page{{size:{size[1]}px {size[2]}px;margin:0}}\n</style>\n"
-                          f"<style>\n{classes}\n</style>\n<style>\n{fonts.css()}\n</style></head>\n<body>\n" + body + "\n</body></html>\n",
-                          encoding="utf-8")
-    return len(pages), left_over
+                          f"<style>\n{classes}\n</style>\n<style>\n{fonts.css()}\n</style></head>\n<body>\n" + body
+                          + f"\n{fit}</body></html>\n", encoding="utf-8")
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("source")
     parser.add_argument("-o", "--output")
+    parser.add_argument("--report", help="빠진 것을 견준 결과를 JSON으로 남길 파일")
     args = parser.parse_args()
     output = Path(args.output) if args.output else Path(args.source).with_suffix(".html")
-    pages, left_over = convert(args.source, output)
-    print(f"{output} ({pages}쪽, {output.stat().st_size / 1e6:.1f}MB, 줄에 넣지 못한 글자 {left_over}개)")
+    report = convert(args.source, output)
+    if args.report:
+        Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"{output} ({report['pages']}쪽, {output.stat().st_size / 1e6:.1f}MB, 줄에 넣지 못한 글자 {report['loose_chars']}개)")
+    print("\n".join(f"주의: {line}" for line in report["warnings"]) or "원본과 견줘 빠진 것 없음")
 
 
 if __name__ == "__main__":
