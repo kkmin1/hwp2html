@@ -4,10 +4,13 @@
 쪽·줄·칸의 위치는 rhwp가 계산한 배치를 쓰므로 한글 프로그램이 필요 없다.
 수식은 원본 수식 스크립트를 KaTeX로 그리고, 끝나면 원본과 결과를 견줘 빠진 것을 알린다.
 
-    python hwp_doc.py 문서.hwpx [-o 결과.html] [--report 보고서.json]
+    python hwp_doc.py 문서.hwpx [-o 결과.html] [--report 보고서.json] [--media 폴더]
+
+--media를 주면 그리기 개체를 편집용 .gtree와 표시용 .svg 한 쌍으로도 저장한다.
 """
 import argparse
 import base64
+import copy
 import html
 import io
 import json
@@ -25,8 +28,13 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import hml2html
+from gtree_to_svg import render as render_gtree, render_object
 from hml2html import hwp_script_to_latex
+from hml_to_gtree import GTreeBuilder
 from hwp2html import find_rhwp
+from hwp_connectors import apply_connector_directions
+from hwpx_to_hml import convert_file
 
 SVG = "{http://www.w3.org/2000/svg}"
 KATEX = Path(__file__).resolve().parent / "katex"
@@ -181,10 +189,10 @@ class Fonts:
 # ───────────────────────── SVG 읽기 ─────────────────────────
 class Item:
     """SVG 요소 하나. box = (x0, y0, x1, y1)"""
-    __slots__ = ("el", "box", "order", "used", "x", "y", "style", "text")
+    __slots__ = ("el", "box", "order", "used", "x", "y", "style", "text", "group")
 
     def __init__(self, el, box, order):
-        self.el, self.box, self.order, self.used = el, box, order, False
+        self.el, self.box, self.order, self.used, self.group = el, box, order, False, None
 
 
 def _f(el, name, default=0.0):
@@ -308,6 +316,7 @@ class Page:
         self.left_over = 0
         self.cells = []          # (box, 배치할 도형 목록)
         self._dots()
+        self._groups()
         self.rows = defaultdict(list)
         for item in self.chars:
             self.rows[int(item.y // 8)].append(item)
@@ -325,6 +334,27 @@ class Page:
                 near[0].used = True
                 chain, size, bold, scale = item.style[:4]
                 item.x = _f(near[0].el, "cx") - self.fonts.pick(chain, bold, scale, "·")[1] * size / 2
+
+    def _groups(self):
+        """한글에서 한 묶음인 도형에 같은 group을 달아 SVG 하나로 나오게 한다."""
+        for group in top_groups(self.tree):
+            b, found = group["bbox"], []
+            free = [s for s in self.shapes if not s.used and s.group is None
+                    and s.box[0] >= b["x"] - 15 and s.box[1] >= b["y"] - 15
+                    and s.box[2] <= b["x"] + b["w"] + 15 and s.box[3] <= b["y"] + b["h"] + 15]
+            for leaf in leaves(group):
+                c = leaf["bbox"]
+                edges = (c["x"], c["y"], c["x"] + c["w"], c["y"] + c["h"])
+                found += [s.order for s in free
+                          if max(abs(p - q) for p, q in zip(s.box, edges)) < 3 + _f(s.el, "stroke-width") / 2]
+            for s in free:
+                if found and min(found) <= s.order <= max(found):
+                    s.group = group
+                    s.used = group.get("art") is not None
+            if group.get("art") is not None:
+                box = (b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"])
+                self.shapes.append(Item(group["art"], box, min(found, default=0)))
+                self.shapes[-1].group = group
 
     # ── 수식 ──
     def group_of(self, node):
@@ -668,8 +698,9 @@ class Page:
         def flush():
             if not cluster:
                 return
-            x0, y0 = min(i.box[0] for i in cluster) - 1, min(i.box[1] for i in cluster) - 1
-            x1, y1 = max(i.box[2] for i in cluster) + 1, max(i.box[3] for i in cluster) + 1
+            pad = 6 if cluster[0].el.get("class") else 1   # 다시 그린 묶음은 화살촉이 조금 나올 수 있다
+            x0, y0 = min(i.box[0] for i in cluster) - pad, min(i.box[1] for i in cluster) - pad
+            x1, y1 = max(i.box[2] for i in cluster) + pad, max(i.box[3] for i in cluster) + pad
             body, needed = [], {}
             for i in cluster:
                 self.svg_fonts(i.el)
@@ -681,7 +712,9 @@ class Page:
             defs = "".join(to_svg(simple_gradient(d)) for d in needed.values())
             text = (f"<defs>{defs}</defs>" if defs else "") + "".join(body)
             text = re.sub(r'(url\(#|\bid=")', rf"\g<1>p{self.number}", text)
-            out.append(f'<svg class="s" style="left:{n(x0 - origin[0])}px;top:{n(y0 - origin[1])}px{level}" '
+            group = cluster[0].group
+            link = f' data-gtree="{html.escape(group["file"])}"' if group and group.get("file") else ""
+            out.append(f'<svg class="s"{link} style="left:{n(x0 - origin[0])}px;top:{n(y0 - origin[1])}px{level}" '
                        f'width="{n(x1 - x0)}" height="{n(y1 - y0)}" '
                        f'viewBox="{n(x0)} {n(y0)} {n(x1 - x0)} {n(y1 - y0)}">{text}</svg>')
             cluster.clear()
@@ -692,7 +725,9 @@ class Page:
                 flush()
                 out.append(self.image(item, origin, level))
                 continue
-            if cluster:
+            if cluster and item.group is not cluster[0].group:
+                flush()
+            if cluster and item.group is None:
                 a, b, c, d = item.box
                 x0, y0 = min(i.box[0] for i in cluster) - 4, min(i.box[1] for i in cluster) - 4
                 x1, y1 = max(i.box[2] for i in cluster) + 4, max(i.box[3] for i in cluster) + 4
@@ -734,8 +769,9 @@ class Page:
 
     def render(self):
         self.boxes, self.floats = [], []
-        self.lines = [s for s in self.shapes if s.el.tag == SVG + "line"]
-        self.fills = [s for s in self.shapes if s.el.tag == SVG + "rect" and s.el.get("stroke", "none") == "none"]
+        self.lines = [s for s in self.shapes if s.el.tag == SVG + "line" and s.group is None]
+        self.fills = [s for s in self.shapes if s.el.tag == SVG + "rect" and s.el.get("stroke", "none") == "none"
+                      and s.group is None]
         width, height = self.tree["bbox"]["w"], self.tree["bbox"]["h"]
         parts = []
         for node in self.tree["children"]:
@@ -764,17 +800,25 @@ class Page:
                 b = node["bbox"]
                 placed.append(f'<div class="x" style="left:{n(b["x"])}px;top:{n(b["y"] + b["h"] * node["eq"]["base"])}px;'
                               f'font-size:0;line-height:0">{self.math(node)}</div>')
-        self.math_drawn = sum(1 for s in self.shapes if not s.used and s.el.tag == SVG + "g")
+        self.math_drawn = sum(1 for s in self.shapes if not s.used and s.el.tag == SVG + "g" and not s.el.get("class"))
 
         # 쪽 바탕과 같은 흰 사각형은 뺀다
         rest = [s for s in self.shapes if not s.used and not (
             s.el.tag == SVG + "rect" and s.el.get("fill") == "#ffffff" and s.el.get("stroke", "none") == "none"
             and (s.box[2] - s.box[0]) > width * 0.7 and (s.box[3] - s.box[1]) > height * 0.7)]
         page_level = []
+        spans = defaultdict(list)
         for s in rest:
-            cx, cy = (s.box[0] + s.box[2]) / 2, (s.box[1] + s.box[3]) / 2
-            home = [c for c in self.cells if c[0][0] - 1 <= s.box[0] and c[0][2] + 1 >= s.box[2]
-                    and c[0][1] - 1 <= s.box[1] and c[0][3] + 1 >= s.box[3] and c[0][0] <= cx <= c[0][2] and c[0][1] <= cy <= c[0][3]]
+            if s.group is not None:
+                spans[id(s.group)].append(s.box)
+        for s in rest:
+            box = s.box
+            if s.group is not None:                   # 묶음은 통째로 한 칸에 넣거나 쪽에 놓는다
+                x0, y0, x1, y1 = zip(*spans[id(s.group)])
+                box = (min(x0), min(y0), max(x1), max(y1))
+            cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+            home = [c for c in self.cells if c[0][0] - 1 <= box[0] and c[0][2] + 1 >= box[2]
+                    and c[0][1] - 1 <= box[1] and c[0][3] + 1 >= box[3] and c[0][0] <= cx <= c[0][2] and c[0][1] <= cy <= c[0][3]]
             if home:
                 min(home, key=lambda c: (c[0][2] - c[0][0]) * (c[0][3] - c[0][1]))[1].append(s)
             else:
@@ -885,7 +929,7 @@ def to_svg(el):
 
 
 def read_source(source, work):
-    """원본의 구역·바탕쪽 XML을 순서대로 읽는다. HWP는 HWPX로 바꿔 읽는다."""
+    """-> (원본의 구역·바탕쪽 XML을 순서대로, 읽은 HWPX 경로). HWP는 HWPX로 바꿔 읽는다."""
     if source.suffix.lower() != ".hwpx":
         target = Path(work) / "source.hwpx"
         result = subprocess.run([find_rhwp(), "export-hwpx", str(source), str(target)],
@@ -896,7 +940,8 @@ def read_source(source, work):
     with zipfile.ZipFile(source) as archive:
         names = [(m[1], int(m[2]), name) for name in archive.namelist()
                  if (m := re.search(r"Contents/(section|masterpage)(\d+)\.xml$", name))]
-        return [(kind, ET.fromstring(archive.read(name))) for kind, _, name in sorted(names, key=lambda t: (t[0] != "section", t[1]))]
+        sections = [(kind, ET.fromstring(archive.read(name))) for kind, _, name in sorted(names, key=lambda t: (t[0] != "section", t[1]))]
+    return sections, source
 
 
 def read_rotations(sections):
@@ -931,8 +976,203 @@ def find_nodes(node, kind):
         yield from find_nodes(child, kind)
 
 
+def top_groups(node):
+    """다른 묶음에 들지 않은 Group 노드"""
+    if node["type"] == "Group":
+        yield node
+        return
+    for child in node.get("children", []):
+        yield from top_groups(child)
+
+
+def leaves(group):
+    for child in group.get("children", []):
+        if child["type"] == "Group":
+            yield from leaves(child)
+        elif child["type"] in ("Rect", "Ellipse", "Path", "Line", "Image"):
+            yield child
+
+
+# ───────────────────────── 그리기 개체 ─────────────────────────
+STROKES = ("line", "connectLine", "arc", "polygon", "curve")
+UNSURE = {"ole": "OLE 개체", "chart": "차트", "textart": "글맵시", "video": "동영상"}
+
+
+def object_box(obj):
+    kind = obj["type"]
+    if kind in ("rect", "image"):
+        return obj["x"], obj["y"], obj["x"] + obj["w"], obj["y"] + obj["h"]
+    if kind in ("circle", "ellipse"):
+        rx, ry = (obj["r"], obj["r"]) if kind == "circle" else (obj["rx"], obj["ry"])
+        return obj["cx"] - rx, obj["cy"] - ry, obj["cx"] + rx, obj["cy"] + ry
+    points = ([(obj["x1"], obj["y1"]), (obj["x2"], obj["y2"])] if kind == "line"
+              else obj.get("points") or obj.get("curve") or obj.get("controls"))
+    xs, ys = zip(*points)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def redraw(objects, group):
+    """GTree 도형을 rhwp가 정한 묶음 자리에 맞춘 <g>로 만든다. 자리가 맞지 않으면 None.
+
+    글자는 본문처럼 HTML로 놓으므로 뺀다. 두 쪽의 도형은 차례와 종류가 같아서 배율과 위치를 바로 구할 수 있다."""
+    objects, nodes = [o for o in objects if o["type"] != "text"], list(leaves(group))
+    kinds = {"rect": ("Rect",), "circle": ("Ellipse",), "ellipse": ("Ellipse",), "image": ("Image",)}
+    if len(objects) != len(nodes) or any(n["type"] not in kinds.get(o["type"], ("Path", "Line")) for o, n in zip(objects, nodes)):
+        return None
+    xs, ys = [], []
+    for obj, node in zip(objects, nodes):
+        if obj["type"] == "arc":                      # rhwp의 호는 상자도 틀릴 수 있다
+            continue
+        (x0, y0, x1, y1), b = object_box(obj), node["bbox"]
+        xs += [(x0, b["x"]), (x1, b["x"] + b["w"])]
+        ys += [(y0, b["y"]), (y1, b["y"] + b["h"])]
+    if not xs:
+        return None
+    mean = [statistics.fmean(v[i] for v in axis) for axis in (xs, ys) for i in (0, 1)]
+    spread = sum((u - mean[0]) ** 2 for u, _ in xs) + sum((u - mean[2]) ** 2 for u, _ in ys)
+    if not spread:
+        return None
+    scale = (sum((u - mean[0]) * (v - mean[1]) for u, v in xs) + sum((u - mean[2]) * (v - mean[3]) for u, v in ys)) / spread
+    x, y = mean[1] - scale * mean[0], mean[3] - scale * mean[2]
+    error = [abs(x + scale * u - v) for u, v in xs] + [abs(y + scale * u - v) for u, v in ys]
+    if scale <= 0 or statistics.quantiles(error, n=20)[-1] > 1.5:
+        return None
+    body = "".join(render_object(obj) for obj in objects)
+    # to_svg가 소수 둘째 자리로 줄이므로 배율은 100배로 적는다
+    return ET.fromstring(f'<g xmlns="http://www.w3.org/2000/svg" class="art" transform="translate({x:.2f},{y:.2f}) scale(.01) '
+                         f'scale({scale * 100:.2f})">{body}</g>')
+
+
+def read_objects(source, hwpx, trees, media, work):
+    """그리기 개체를 hml2html과 같은 방식(GTree)으로 읽는다. -> (저장한 개수, 경고)
+
+    - media가 있으면 개체마다 편집용 .gtree와 표시용 .svg를 저장하고 묶음 노드에 파일 이름을 단다.
+    - rhwp는 호의 모양과 연결선 화살표 방향을 틀리게 그린다. 그런 묶음은 GTree로 그린 것을 group["art"]에 둔다."""
+    hml = Path(work) / "source.hml"
+    convert_file(hwpx, hml)
+    root = ET.parse(hml).getroot()
+    warnings = []
+    if source.suffix.lower() == ".hwp":
+        problem = apply_connector_directions(source, root)
+        warnings += [problem] if problem else []
+    containers, singles = [], []
+
+    def walk(el):
+        for child in el:
+            if child.tag == "CONTAINER":
+                containers.append(child)
+            else:
+                if child.tag in hml2html.SHAPE_TAGS:
+                    singles.append(child)
+                walk(child)
+
+    walk(root)
+    count, seen, skipped = Counter(), set(), Counter()
+    if media:
+        media = Path(media)
+        media.mkdir(parents=True, exist_ok=True)
+
+    def save(data, kind):
+        svg = render_gtree(data)
+        if kind == "shape":                       # 글머리표처럼 똑같은 도형은 한 번만
+            if svg in seen:
+                return None
+            seen.add(svg)
+        count[kind] += 1
+        name = f"{source.stem}_{kind}_{count[kind]:03d}"
+        (media / f"{name}.gtree").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        (media / f"{name}.svg").write_text(svg, encoding="utf-8")
+        return f"{media.name}/{name}.gtree"
+
+    groups = [g for tree in trees for g in top_groups(tree)]
+    free = set(range(len(groups)))
+    for index, container in enumerate(containers):
+        size = container.find("SHAPEOBJECT/SIZE")
+        w, h = (float(size.get(key)) / 75 for key in ("Width", "Height"))
+        # 한 쪽에 묶음이 여럿이면 rhwp의 차례가 뒤집히기도 하므로 크기로 찾는다
+        found = min(free, key=lambda i: (round(abs(groups[i]["bbox"]["w"] - w) + abs(groups[i]["bbox"]["h"] - h)), abs(i - index)),
+                    default=None)
+        group = None
+        if found is not None and abs(groups[found]["bbox"]["w"] - w) + abs(groups[found]["bbox"]["h"] - h) < 2:
+            free.discard(found)
+            group = groups[found]
+        wrong = any(el.tag in ("ARC", "CONNECTLINE") for el in container.iter())
+        try:
+            builder = GTreeBuilder(hml2html)
+            builder._root = root
+            builder.consume_container(container)
+            if group and wrong:
+                group["art"] = None if builder.warnings else redraw(copy.deepcopy(builder.objects), group)
+            if media:
+                name = save(builder.build(), "graph")
+                if group:
+                    group["file"] = name
+                if builder.warnings:
+                    skipped["편집용 그림 파일에 옮기지 못한 부분이 있어요"] += 1
+        except (Exception, SystemExit) as exc:
+            skipped[f"편집용 그림 파일을 만들지 못했어요({exc})"] += 1
+        if wrong and not (group and group.get("art") is not None):
+            skipped["호나 연결선이 든 그림의 모양·화살표 방향이 다를 수 있어요"] += 1
+    for shape in singles:
+        if shape.tag in ("ARC", "CONNECTLINE"):
+            skipped["묶이지 않은 호·연결선의 모양·화살표 방향이 다를 수 있어요"] += 1
+        text = shape.find(".//DRAWTEXT/PARALIST")
+        if not media or (shape.tag == "RECTANGLE" and text is not None and "".join(text.itertext()).strip()):
+            continue                                  # 글상자는 본문에 글로 들어간다
+        try:
+            builder = GTreeBuilder(hml2html)
+            builder._root = root
+            builder.consume_shape(shape)
+            if builder.objects:
+                save(builder.build(1, 1), "shape")
+        except (Exception, SystemExit) as exc:
+            skipped[f"편집용 도형 파일을 만들지 못했어요({exc})"] += 1
+    return dict(count), warnings + [f"{text}: {times}개" for text, times in skipped.items()]
+
+
+def count_objects(sections, trees):
+    """원본과 배치 트리의 묶음·도형 수를 견준다."""
+    source, result, unsure = Counter(), Counter(), Counter()
+
+    def walk(el, grouped):
+        for child in el:
+            tag = child.tag.split("}")[-1]
+            if tag in UNSURE:
+                unsure[UNSURE[tag]] += 1
+            if tag == "container" and not grouped:
+                source["group"] += 1
+            if tag in STROKES or tag in ("rect", "ellipse"):
+                kind = "rect" if tag == "rect" else "ellipse" if tag == "ellipse" else "stroke"
+                source[("in " if grouped else "") + kind] += 1
+            walk(child, grouped or tag == "container")
+
+    for kind, root in sections:
+        if kind == "section":
+            walk(root, False)
+
+    names = {"Rect": "rect", "Ellipse": "ellipse", "Path": "stroke", "Line": "stroke"}
+
+    def look(node, parent):
+        if node["type"] == "Group":
+            result["group"] += 1
+            for leaf in leaves(node):
+                if leaf["type"] in names:
+                    result["in " + names[leaf["type"]]] += 1
+            return
+        if node["type"] in names and not (node["type"] == "Line" and parent in ("Table", "Cell", "FootnoteArea")):
+            result[names[node["type"]]] += 1
+        for child in node.get("children", []):
+            look(child, node["type"])
+
+    for tree in trees:
+        look(tree, "")
+    shapes = [k for k in source if k != "group"]
+    return {"source": sum(source[k] for k in shapes), "missing": sum(max(0, source[k] - result[k]) for k in shapes),
+            "groups": source["group"], "groups_missing": max(0, source["group"] - result["group"]), "unsure": dict(unsure)}
+
+
 # ───────────────────────── 수식 ─────────────────────────
-WORDS = {"THEREFORE": "∴", "BECAUSE": "∵", "LRARROW": "⇔", "DELTA": "Δ", "LSLANT": "⩽", "GSLANT": "⩾", "BULLET": "∙"}
+WORDS = {"THEREFORE": "∴", "BECAUSE": "∵", "LRARROW": "⇔", "DELTA": "Δ", "LSLANT": "/", "BULLET": "∙"}
 
 
 def to_latex(script):
@@ -1107,16 +1347,22 @@ def check_loss(sections, equations, text, made):
                           "as_drawing": made["math_drawn"]},
             "tables": {"source": count["tbl"], "result": made["tables"], "missing": max(0, count["tbl"] - made["tables"])},
             "images": {"source": count["pic"], "result": made["images"], "missing": max(0, count["pic"] - made["images"])},
+            "objects": made["objects"],
             "unread_elements": dict(made["dropped"])}
 
 
 def loss_lines(report):
     """보고서에서 사람이 볼 문제만 한 줄씩"""
-    names = {"text": "글자", "equations": "수식", "tables": "표", "images": "그림"}
+    names = {"text": "글자", "equations": "수식", "tables": "표", "images": "그림", "objects": "도형"}
     lines = [f"{names[key]} {report[key]['source']}개 중 {report[key]['missing']}개가 빠졌어요"
              for key in names if report[key]["missing"] > 0]
     if report["equations"]["as_drawing"]:
         lines.append(f"수식 {report['equations']['as_drawing']}개는 글자가 아닌 그림으로 넣었어요")
+    if report["objects"]["groups_missing"]:
+        lines.append(f"묶은 그림 {report['objects']['groups']}개 중 {report['objects']['groups_missing']}개가 빠졌어요")
+    if report["objects"]["unsure"]:
+        kinds = ", ".join(f"{name} {count}개" for name, count in report["objects"]["unsure"].items())
+        lines.append(f"{kinds}가 있어요. 제대로 나왔는지 직접 확인해 주세요")
     if report["unread_elements"]:
         lines.append(f"읽지 못한 도형 {sum(report['unread_elements'].values())}개가 빠졌어요")
     return lines
@@ -1166,7 +1412,7 @@ document.fonts?document.fonts.ready.then(fit):fit()})()
 """
 
 
-def convert(source, output):
+def convert(source, output, media=None):
     """-> 보고서(쪽 수와 빠진 것)"""
     source, output = Path(source).resolve(), Path(output)
     with tempfile.TemporaryDirectory() as work:
@@ -1179,11 +1425,15 @@ def convert(source, output):
         if not svgs or len(svgs) != len(trees):
             raise RuntimeError(f"쪽 수가 맞지 않습니다: {len(svgs)} / {len(trees)}")
         fonts, pages, left_over = Fonts(), [], 0
-        sections = read_source(source, work)
+        sections, hwpx = read_source(source, work)
         rotations, equations = read_rotations(sections), read_equations(sections)
         layouts = [json.loads(tree.read_text(encoding="utf-8")) for tree in trees]
         drawings = [read_svg(svg) for svg in svgs]
-        made = {"math": [], "math_drawn": 0, "dropped": Counter()}
+        try:
+            saved, object_warnings = read_objects(source, hwpx, layouts, media, work)
+        except Exception as exc:                          # 본문 변환은 계속한다
+            saved, object_warnings = {}, [f"그리기 개체를 따로 읽지 못했어요: {exc}"]
+        made = {"math": [], "math_drawn": 0, "dropped": Counter(), "objects": count_objects(sections, layouts)}
         for number, (svg, tree, own) in enumerate(zip(drawings, layouts, match_equations(equations, layouts, drawings)), 1):
             page = Page(number, svg, tree, fonts, rotations, own)
             pages.append(page.render())
@@ -1196,7 +1446,8 @@ def convert(source, output):
         text = html.unescape(re.sub(r"<[^>]*>|\x01\d+\x02", "", body))
         report = {"engine": "hwp_doc", "pages": len(pages), "loose_chars": left_over,
                   **check_loss(sections, equations, text, made)}
-        report["warnings"] = loss_lines(report)
+        report["saved_objects"] = saved
+        report["warnings"] = loss_lines(report) + object_warnings
         body = re.sub(r"\x01(\d+)\x02", lambda m: equations[int(m[1])]["html"], body)
         math_css, fit = (f"<style>\n{katex_css()}\n</style>\n", FIT) if made["math"] else ("", "")
         size = re.search(r'style="width:([\d.]+)px;height:([\d.]+)px"', pages[0])
@@ -1214,9 +1465,10 @@ def main():
     parser.add_argument("source")
     parser.add_argument("-o", "--output")
     parser.add_argument("--report", help="빠진 것을 견준 결과를 JSON으로 남길 파일")
+    parser.add_argument("--media", help="그리기 개체를 .gtree와 .svg로 따로 저장할 폴더")
     args = parser.parse_args()
     output = Path(args.output) if args.output else Path(args.source).with_suffix(".html")
-    report = convert(args.source, output)
+    report = convert(args.source, output, args.media)
     if args.report:
         Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"{output} ({report['pages']}쪽, {output.stat().st_size / 1e6:.1f}MB, 줄에 넣지 못한 글자 {report['loose_chars']}개)")
