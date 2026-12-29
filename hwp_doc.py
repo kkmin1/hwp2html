@@ -205,6 +205,15 @@ GROUP_MOVE = re.compile(r"translate\(([-\d.e]+),([-\d.e]+)\)(?:\s*scale\(([-\d.e
 def _box(el):
     tag = el.tag.replace(SVG, "")
     pad = _f(el, "stroke-width") / 2 if el.get("stroke", "none") != "none" else 0
+    matrix = re.match(r"matrix\(([^)]*)\)$", el.get("transform", "")) if tag == "g" else None
+    if matrix:                                # 그림자: 도형을 통째로 옮겨 한 번 더 그린 묶음
+        a, b, c, d, e, f = (float(v) for v in re.split(r"[ ,]+", matrix[1].strip()))
+        ends = [(a * x + c * y + e, b * x + d * y + f) for box in map(_box, el) if box
+                for x in (box[0], box[2]) for y in (box[1], box[3])]
+        if not ends:
+            return None
+        xs, ys = zip(*ends)
+        return (min(xs), min(ys), max(xs), max(ys))
     if tag == "g":                            # 수식 등: translate(x,y) scale(a,b) 안에 상대 좌표로 그린 묶음
         move = GROUP_MOVE.match(el.get("transform", ""))
         if not move:
@@ -306,6 +315,8 @@ def read_svg(path):
             return
         box = _box(el)
         if box:
+            if tag == "g" and el.get("transform", "").startswith("matrix"):
+                el.set("class", "shadow")             # 수식 묶음과 가린다
             shapes.append(Item(el, box, order))
         elif tag not in ("title", "desc", "metadata"):
             dropped[tag] += 1
@@ -388,7 +399,9 @@ class Page:
         node["done"] = True
         self.math_used.append(eq["index"])
         color = f";color:{eq['color']}" if eq["color"].lower() not in ("#000000", "") else ""
-        return (f'<span class="q" data-w="{n(node["bbox"]["w"])}" style="width:{n(node["bbox"]["w"])}px{extra}">'
+        # 다른 프로그램이 만든 문서에는 수식 폭이 실제보다 훨씬 크게 적히기도 한다. 그때는 글자를 늘리지 않는다
+        loose = group and group.box and node["bbox"]["w"] > 1.15 * (group.box[2] - node["bbox"]["x"])
+        return (f'<span class="q" data-w="{0 if loose else n(node["bbox"]["w"])}" style="width:{n(node["bbox"]["w"])}px{extra}">'
                 f'<span class="e" style="font-size:{n(eq["size"] * 2)}px{color}"><i></i><span class="k">\x01{eq["index"]}\x02</span></span></span>')
 
     # ── 글 ──
@@ -718,7 +731,7 @@ class Page:
         def flush():
             if not cluster:
                 return
-            pad = 6 if cluster[0].el.get("class") else 1   # 다시 그린 묶음은 화살촉이 조금 나올 수 있다
+            pad = 6 if cluster[0].el.get("class") == "art" else 1   # 다시 그린 묶음은 화살촉이 조금 나올 수 있다
             x0, y0 = min(i.box[0] for i in cluster) - pad, min(i.box[1] for i in cluster) - pad
             x1, y1 = max(i.box[2] for i in cluster) + pad, max(i.box[3] for i in cluster) + pad
             body, needed = [], {}
@@ -1239,7 +1252,7 @@ def to_latex(script):
     script = re.sub(r"(?<![A-Za-z])(" + "|".join(WORDS) + r")(?![A-Za-z])", lambda m: f" {WORDS[m[1]]} ", script)
     # 한글은 붙여 쓴 sint도 함수 sin(정체)과 변수 t(이탤릭)로 읽는다. 따옴표 안은 글이므로 둔다
     script = "".join(part if part.startswith('"') else GLUED.sub(r"\1 ", part) for part in re.split(r'("[^"]*")', script))
-    script = script.replace("!=", " ≠ ").replace("==", " ≡ ")
+    script = script.replace("+-", " ± ").replace("-+", " ∓ ").replace("!=", " ≠ ").replace("==", " ≡ ")
     latex = hwp_script_to_latex(re.sub(r"\brm\s+bold\b", "bold", script))
     latex = re.sub(r"(?<![\\A-Za-z])bold(?=[\s{\\])", r"\\boldsymbol ", latex)
     latex = UPRIGHT.sub(lambda m: rf"\operatorname{{{m[1]}}}" if m[1] in ("cosec", "mod") else rf"\{m[1]} ", latex)
@@ -1307,7 +1320,7 @@ def drawn_math(group):
 
 
 def written_math(script):
-    script = re.sub(r"<->|->|<-|<<|>>|<=|>=|=>", " ", script)
+    script = re.sub(r"<->|->|<-|<<|>>|<=|>=|=>|\+-|-\+", " ", script)
     return "".join(ch for ch in script if ch in "0123456789+<>"), Counter(ch for ch in script if ch.isascii() and ch.isalpha())
 
 
@@ -1489,10 +1502,10 @@ x.innerHTML=katex.renderToString("\\\\displaystyle "+x.textContent,{output:"html
 macros:{"\\\\arraystretch":"0.85"}})});
 function fit(){var q=[].slice.call(document.querySelectorAll(".q")).map(function(x){
 var e=x.firstChild,w=e.offsetWidth,t=2*x.dataset.w,d=[],s=0;
-if(w&&t/w<.97)[].forEach.call(e.querySelectorAll(".mopen,.mclose"),function(m){
+if(w&&t&&t/w<.97)[].forEach.call(e.querySelectorAll(".mopen,.mclose"),function(m){
 if(!m.querySelector(".delimsizing.mult,.size3,.size4")&&!m.matches(".size3,.size4"))return;
 var p=m.querySelector(".vlist-t")||m,v=p.offsetWidth||2*p.getBoundingClientRect().width,g=parseFloat(getComputedStyle(p).marginRight)||0;d.push([p,v,g]);s+=v+g});
-var k=s?Math.max(.45,Math.min(1,(t-w+s)/s)):1;return{e:e,d:d,k:k,r:w?t/(w-s*(1-k)):1}});
+var k=s?Math.max(.45,Math.min(1,(t-w+s)/s)):1;return{e:e,d:d,k:k,r:w&&t?t/(w-s*(1-k)):1}});
 q.forEach(function(o){if(o.k<1)o.d.forEach(function(a){var c=a[0].style;if(!a[0].matches(".vlist-t"))c.display="inline-block";
 c.transformOrigin="0 0";c.transform="scaleX("+o.k+")";c.marginRight=a[2]*o.k-a[1]*(1-o.k)+"px"});
 if(Math.abs(o.r-1)>.01)o.e.style.transform="scale("+Math.max(.5,Math.min(1.6,o.r))/2+",.5)"})}
