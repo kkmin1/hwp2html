@@ -31,7 +31,7 @@ from pathlib import Path
 import hml2html
 from gtree_to_svg import render as render_gtree, render_object
 from hml2html import hwp_script_to_latex
-from hml_to_gtree import GTreeBuilder
+from hml_to_gtree import SVG_SCALE, GTreeBuilder
 from hwp2html import find_rhwp
 from hwp_connectors import apply_connector_directions
 from hwpx_to_hml import convert_file
@@ -337,7 +337,8 @@ class Page:
 
     def _groups(self):
         """한글에서 한 묶음인 도형에 같은 group을 달아 SVG 하나로 나오게 한다."""
-        for group in top_groups(self.tree):
+        alone = [node for node in top_groups(self.tree, ("Path", "Line")) if node.get("art") is not None]
+        for group in [*top_groups(self.tree), *alone]:
             b, found = group["bbox"], []
             free = [s for s in self.shapes if not s.used and s.group is None
                     and s.box[0] >= b["x"] - 15 and s.box[1] >= b["y"] - 15
@@ -976,16 +977,22 @@ def find_nodes(node, kind):
         yield from find_nodes(child, kind)
 
 
-def top_groups(node):
-    """다른 묶음에 들지 않은 Group 노드"""
-    if node["type"] == "Group":
+def top_groups(node, kinds=("Group",)):
+    """다른 묶음에 들지 않은 Group 노드. kinds를 주면 묶이지 않은 그 종류의 노드(표·각주 선은 뺀다)"""
+    if node["type"] in kinds:
         yield node
         return
+    if node["type"] == "Group" or ("Line" in kinds and node["type"] == "FootnoteArea"):
+        return
     for child in node.get("children", []):
-        yield from top_groups(child)
+        if "Line" in kinds and child["type"] == "Line" and node["type"] in ("Table", "Cell"):
+            continue
+        yield from top_groups(child, kinds)
 
 
 def leaves(group):
+    if group["type"] != "Group":                      # 묶이지 않은 도형 하나
+        yield group
     for child in group.get("children", []):
         if child["type"] == "Group":
             yield from leaves(child)
@@ -1043,6 +1050,14 @@ def redraw(objects, group):
                          f'scale({scale * 100:.2f})">{body}</g>')
 
 
+def redraw_single(objects, corner, node):
+    """묶이지 않은 도형 하나를 rhwp가 정한 자리에 맞춘 <g>로 만든다. corner는 GTree 좌표의 도형 상자 왼쪽 위"""
+    scale, b = 1 / (75 * SVG_SCALE), node["bbox"]
+    body = "".join(render_object(obj) for obj in objects if obj["type"] != "text")
+    return ET.fromstring(f'<g xmlns="http://www.w3.org/2000/svg" class="art" transform="translate({b["x"] - scale * corner[0]:.2f},'
+                         f'{b["y"] - scale * corner[1]:.2f}) scale(.01) scale({scale * 100:.2f})">{body}</g>')
+
+
 def read_objects(source, hwpx, trees, media, work):
     """그리기 개체를 hml2html과 같은 방식(GTree)으로 읽는다. -> (저장한 개수, 경고)
 
@@ -1089,11 +1104,12 @@ def read_objects(source, hwpx, trees, media, work):
     for index, container in enumerate(containers):
         size = container.find("SHAPEOBJECT/SIZE")
         w, h = (float(size.get(key)) / 75 for key in ("Width", "Height"))
-        # 한 쪽에 묶음이 여럿이면 rhwp의 차례가 뒤집히기도 하므로 크기로 찾는다
-        found = min(free, key=lambda i: (round(abs(groups[i]["bbox"]["w"] - w) + abs(groups[i]["bbox"]["h"] - h)), abs(i - index)),
-                    default=None)
+        # 한 쪽에 묶음이 여럿이면 rhwp의 차례가 뒤집히기도 하므로 크기와 도형 수로 찾는다
+        parts = sum(el.tag in hml2html.SHAPE_TAGS or el.tag == "PICTURE" for el in container.iter())
+        near = [i for i in free if abs(groups[i]["bbox"]["w"] - w) + abs(groups[i]["bbox"]["h"] - h) < 2]
+        found = min(near, key=lambda i: (abs(len(list(leaves(groups[i]))) - parts), abs(i - index)), default=None)
         group = None
-        if found is not None and abs(groups[found]["bbox"]["w"] - w) + abs(groups[found]["bbox"]["h"] - h) < 2:
+        if found is not None:
             free.discard(found)
             group = groups[found]
         wrong = any(el.tag in ("ARC", "CONNECTLINE") for el in container.iter())
@@ -1113,9 +1129,23 @@ def read_objects(source, hwpx, trees, media, work):
             skipped[f"편집용 그림 파일을 만들지 못했어요({exc})"] += 1
         if wrong and not (group and group.get("art") is not None):
             skipped["호나 연결선이 든 그림의 모양·화살표 방향이 다를 수 있어요"] += 1
+    lone = [node for tree in trees for node in top_groups(tree, ("Path", "Line"))]
     for shape in singles:
         if shape.tag in ("ARC", "CONNECTLINE"):
-            skipped["묶이지 않은 호·연결선의 모양·화살표 방향이 다를 수 있어요"] += 1
+            try:
+                builder = GTreeBuilder(hml2html)
+                builder._root = root
+                builder.consume_shape(shape)
+                part = builder.get_sc(shape)
+                box = builder.transformed_bbox(part, builder.apply_shape_position(shape, builder.get_render_matrix(part)))
+                w, h = ((box[i + 2] - box[i]) / (75 * SVG_SCALE) for i in (0, 1))
+                same = [node for node in lone if abs(node["bbox"]["w"] - w) + abs(node["bbox"]["h"] - h) < 2]
+                if not same or builder.warnings:
+                    raise ValueError
+                lone = [node for node in lone if node is not same[0]]
+                same[0]["art"] = redraw_single(builder.objects, box, same[0])
+            except (Exception, SystemExit):
+                skipped["묶이지 않은 호·연결선의 모양·화살표 방향이 다를 수 있어요"] += 1
         text = shape.find(".//DRAWTEXT/PARALIST")
         if not media or (shape.tag == "RECTANGLE" and text is not None and "".join(text.itertext()).strip()):
             continue                                  # 글상자는 본문에 글로 들어간다
@@ -1405,8 +1435,8 @@ td{padding:0;vertical-align:top}
 
 # 글꼴이 달라 생기는 폭 차이를 원본 수식의 폭에 맞춘다
 FIT = """<script>
-(function(){function fit(){document.querySelectorAll(".q").forEach(function(q){
-var e=q.firstChild,w=e.offsetWidth,r=w?q.dataset.w/w:1;if(Math.abs(r-1)>.01)e.style.transform="scaleX("+Math.max(.5,Math.min(1.6,r))+")"})}
+(function(){function fit(){var q=[].slice.call(document.querySelectorAll(".q")),w=q.map(function(x){return x.firstChild.offsetWidth});
+q.forEach(function(x,i){var r=w[i]?x.dataset.w/w[i]:1;if(Math.abs(r-1)>.01)x.firstChild.style.transform="scaleX("+Math.max(.5,Math.min(1.6,r))+")"})}
 document.fonts?document.fonts.ready.then(fit):fit()})()
 </script>
 """

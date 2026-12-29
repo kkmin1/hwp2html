@@ -738,14 +738,17 @@ class GTreeBuilder:
         segments = elem.findall("SEGMENT")
         if not segments:
             return
-        points = []
+        points, kinds = [], ["Curve"]
         first = segments[0]
         points.append(self.apply_mat(mat, float(first.get("X1", "0")), float(first.get("Y1", "0"))))
         for seg in segments:
             points.append(self.apply_mat(mat, float(seg.get("X2", "0")), float(seg.get("Y2", "0"))))
-        deduped = []
-        for pt in points:
+            kinds.append("Line" if seg.get("Type") == "Line" else "Curve")
+        deduped, lines = [], []
+        for pt, kind in zip(points, kinds):
             if not deduped or abs(deduped[-1][0] - pt[0]) > 0.1 or abs(deduped[-1][1] - pt[1]) > 0.1:
+                if deduped and kind == "Line":
+                    lines.append(len(deduped) - 1)      # 이 번째 구간은 직선이다
                 deduped.append(pt)
         if len(deduped) < 2:
             return
@@ -758,6 +761,7 @@ class GTreeBuilder:
             "dash": dash,
             "arrow": arrow,
             "opacity": 1,
+            **({"straight": lines} if lines else {}),
             **self.line_extras(elem),
         }
         self.objects.append(obj)

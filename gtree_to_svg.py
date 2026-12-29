@@ -64,6 +64,22 @@ def spline_segments(points):
     return segments
 
 
+def curve_segments(obj):
+    """곡선 객체를 베지에 조각으로. straight에 든 구간은 직선이고, 그 사이의 곡선끼리만 부드럽게 잇는다."""
+    points = [tuple(p) for p in obj["points"]]
+    straight = set(obj.get("straight", ()))
+    segments, start = [], 0
+    for i in range(len(points) - 1):
+        if i in straight:
+            if i > start:
+                segments += spline_segments(points[start:i + 1])
+            segments.append((points[i], points[i], points[i + 1], points[i + 1]))
+            start = i + 1
+    if start < len(points) - 1:
+        segments += spline_segments(points[start:])
+    return segments
+
+
 def segments_path(segments):
     head = segments[0][0]
     return f"M {head[0]:.2f} {head[1]:.2f}" + "".join(
@@ -198,7 +214,7 @@ def render_object(obj):
         if kind == "arc" and "curve" not in obj:
             return finish(f'<path d="{arc_path(obj)}" fill="none" {line}/>', *[(0, 0)] * 4)
         exact = obj.get("curve") if kind == "arc" else obj.get("controls")
-        segments = [tuple(map(tuple, exact))] if exact else spline_segments([tuple(p) for p in obj["points"]])
+        segments = [tuple(map(tuple, exact))] if exact else curve_segments(obj)
         first, last = segments[0][0], segments[-1][3]
         arc_type = obj.get("arcType") if kind == "arc" else None
         if arc_type in {"Pie", "Chord"} or (kind == "arc" and fill != "none"):
