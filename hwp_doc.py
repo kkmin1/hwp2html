@@ -187,12 +187,18 @@ class Fonts:
 
 
 # ───────────────────────── SVG 읽기 ─────────────────────────
+def private(ch):
+    """한글 전용 문자(사용자 정의 영역)인가"""
+    return 0xE000 <= ord(ch) < 0xF900 or ord(ch) >= 0xF0000
+
+
 class Item:
     """SVG 요소 하나. box = (x0, y0, x1, y1)"""
-    __slots__ = ("el", "box", "order", "used", "x", "y", "style", "text", "group")
+    __slots__ = ("el", "box", "order", "used", "x", "y", "style", "text", "group", "painted")
 
     def __init__(self, el, box, order):
         self.el, self.box, self.order, self.used, self.group = el, box, order, False, None
+        self.painted = []                         # 표 선에서 칸 테두리로 옮긴 구간
 
 
 def _f(el, name, default=0.0):
@@ -300,7 +306,13 @@ def read_svg(path):
             if match:
                 x, y, scale = float(match[1]) + _f(el, "x"), float(match[2]) + _f(el, "y"), float(match[3] or 1)
             elif el.get("transform") or not el.text or el.get("text-anchor"):
-                item = Item(el, (_f(el, "x"), _f(el, "y") - 10, _f(el, "x") + 10, _f(el, "y")), order)
+                x, y, w, h = _f(el, "x"), _f(el, "y"), 10, 10
+                matrix = re.match(r"matrix\(([^)]*)\)$", el.get("transform", ""))
+                if matrix:                            # 원문자의 속 글자 등: 좌표가 transform에 들어 있다
+                    a, b, c, d, e, f = (float(v) for v in re.split(r"[ ,]+", matrix[1].strip()))
+                    if not b and not c:
+                        x, y, w, h = a * x + e, d * y + f, a * _f(el, "font-size", 10), d * _f(el, "font-size", 10)
+                item = Item(el, (x, y - h, x + w, y), order)
                 shapes.append(item)
                 return
             else:
@@ -334,6 +346,7 @@ class Page:
         self.shapes, self.chars, self.defs, self.dropped = svg
         self.equations = equations                # 이 쪽의 Equation 노드 순서대로 [수식 또는 None]
         self.math_used, self.math_drawn = [], 0
+        self.lost_marks = 0                       # 글자로도 도형으로도 나오지 않은 한글 전용 문자
         for node, eq in zip(find_nodes(self.tree, "Equation"), equations):
             node["eq"] = eq
             node["done"] = False
@@ -443,9 +456,18 @@ class Page:
             text = run.get("displayText") or run["text"]     # 각주 번호는 displayText에만 있다
             flat = [(ch, it.x if i == 0 else None, it) for it in items for i, ch in enumerate(it.text) if not ch.isspace()]
             k = 0
+            b, short = run["bbox"], sum(not ch.isspace() for ch in text) - len(flat)
+            marks = [s for s in self.shapes if s.el.tag == SVG + "text" and b["x"] - 1 <= s.box[0] <= b["x"] + b["w"] + 1
+                     and b["y"] <= s.box[3] <= b["y"] + b["h"] + 2] if short > 0 and any(map(private, text)) else []
             for ch in text:
                 if ch.isspace():
                     glyphs.append([" ", None, None, None])
+                elif short > 0 and private(ch):       # 원문자 등은 rhwp가 도형으로 그린다
+                    short -= 1
+                    if marks:
+                        marks.pop()
+                    else:
+                        self.lost_marks += 1
                 elif k < len(flat):
                     glyphs.append([flat[k][0], flat[k][1], flat[k][2].y, flat[k][2].style])
                     k += 1
@@ -589,13 +611,17 @@ class Page:
                 if (r, k) not in grid:
                     placed[r].append((k, k + 1, r + 1, None))
 
-        rows = []
+        rows, outer = [], [0, 0]                   # outer: 표 위·아래 바깥 테두리 굵기
         for r in range(len(ys) - 1):
             tds = []
             for x0, x1, y1, cell in sorted(placed[r], key=lambda t: t[0]):
                 box = (xs[x0], ys[r], xs[x1], ys[y1])
                 attrs = (f' colspan="{x1 - x0}"' if x1 - x0 > 1 else "") + (f' rowspan="{y1 - r}"' if y1 - r > 1 else "")
                 style, left, top = self.decorate(box)
+                for i, side in enumerate(("top", "bottom")):
+                    edge = re.search(rf"border-{side}:([\d.]+)px", style) if (r == 0, y1 == len(ys) - 1)[i] else None
+                    if edge:
+                        outer[i] = max(outer[i], 1, int(float(edge[1])))
                 inner = ""
                 if cell is not None:
                     holder = []
@@ -605,41 +631,39 @@ class Page:
                     inner = Cell(f'<div class="c" style="{move}width:{n(box[2] - box[0])}px">', body, holder)
                 tds.append((f'<td{attrs}{f" style={chr(34)}{style}{chr(34)}" if style else ""}>', inner))
             rows.append((ys[r + 1] - ys[r], tds))
-        return TableOut(xs, rows)
+        return TableOut(xs, rows, outer)
 
     def decorate(self, box):
         """칸을 둘러싼 SVG 선·배경을 CSS 테두리·배경으로 바꾼다."""
         x0, y0, x1, y1 = box
         css, widths = [], {}
         for side in ("top", "right", "bottom", "left"):
-            hits = []
+            across = side in ("top", "bottom")
+            at = {"top": y0, "bottom": y1, "left": x0, "right": x1}[side]
+            start, end = (x0, x1) if across else (y0, y1)
+            slack = min(3, (end - start) / 3)
+            hits = []                                 # (시작, 끝, 선 위치, 선)
             for s in self.lines:
                 a, b, c, d = s.box
-                if side in ("top", "bottom"):
-                    at, lo, hi, mid, flat = y0 if side == "top" else y1, a, c, (x0 + x1) / 2, d - b < 6 and c - a > d - b
-                    pos = (b + d) / 2
-                else:
-                    at, lo, hi, mid, flat = x0 if side == "left" else x1, b, d, (y0 + y1) / 2, c - a < 6 and d - b > c - a
-                    pos = (a + c) / 2
-                if flat and abs(pos - at) < 2.6 and lo <= mid <= hi:
-                    hits.append((pos, s))
+                if not across:
+                    a, b, c, d = b, a, d, c
+                if d - b < 6 and c - a > d - b and abs((b + d) / 2 - at) < 2.6 and min(c, end) - max(a, start) > slack:
+                    hits.append((a, c, (b + d) / 2, s))
             if not hits:
                 continue
-            for _, s in hits:
-                s.used = True
-            el = max(hits, key=lambda h: _f(h[1].el, "stroke-width"))[1].el
-            width = _f(el, "stroke-width", 1)
-            spread = max(h[0] for h in hits) - min(h[0] for h in hits)
-            kind = "solid"
-            dash = el.get("stroke-dasharray")
-            if spread > 1:
-                kind, width = "double", max(3, spread + width)
-            elif dash:
-                first = float(re.split(r"[ ,]+", dash)[0])
-                kind = "dotted" if first <= width * 1.6 else "dashed"
-            shown = max(1, round(width)) if width >= 0.75 else width
-            css.append(f"border-{side}:{n(shown)}px {kind} {el.get('stroke')}")
-            widths[side] = max(1, int(shown))
+            # 큰 칸은 변의 일부에만 선이 있거나 구간마다 선이 다를 수 있다. 변 전체가 같을 때만 이 칸의 테두리로 삼고,
+            # 아니면 맞닿은 칸에 맡긴다. 아무 칸도 맡지 않은 구간은 leftover_lines()가 그대로 그린다
+            cuts = sorted({start, end, *(min(max(v, start), end) for h in hits for v in h[:2])})
+            looks = {self.border([h for h in hits if h[0] <= (lo + hi) / 2 <= h[1]])
+                     for lo, hi in zip(cuts, cuts[1:]) if hi - lo > slack}
+            widths[side] = max((look[0] for look in looks if look), default=0)
+            if len(looks) != 1 or None in looks:
+                continue
+            shown, kind, color = looks.pop()
+            css.append(f"border-{side}:{n(shown)}px {kind} {color}")
+            for h in hits:
+                h[3].used = True
+                h[3].painted.append((start, end))
         for s in self.fills:
             a, b, c, d = s.box
             if a <= x0 + 1.5 and b <= y0 + 1.5 and c >= x1 - 1.5 and d >= y1 - 1.5 and \
@@ -648,7 +672,42 @@ class Page:
                 if paint:
                     css.append(f"background:{paint}")
                     s.used = True
-        return ";".join(css), widths.get("left", 0) / 2, widths.get("top", 0) / 2
+        return ";".join(css), max(1, int(widths["left"])) / 2 if widths.get("left") else 0, \
+            max(1, int(widths["top"])) / 2 if widths.get("top") else 0
+
+    @staticmethod
+    def border(hits):
+        """겹쳐 있는 선들 -> (굵기, 종류, 색). 선이 없으면 None"""
+        if not hits:
+            return None
+        el = max((h[3].el for h in hits), key=lambda e: _f(e, "stroke-width"))
+        width = _f(el, "stroke-width", 1)
+        spread = max(h[2] for h in hits) - min(h[2] for h in hits)
+        kind, dash = "solid", el.get("stroke-dasharray")
+        if spread > 1:
+            kind, width = "double", max(3, spread + width)
+        elif dash:
+            first = float(re.split(r"[ ,]+", dash)[0])
+            kind = "dotted" if first <= width * 1.6 else "dashed"
+        # 브라우저는 표 테두리를 정수 픽셀로 그린다. 0.4mm(1.44px)를 1px로 내리면 0.12mm 선과 구별되지 않는다
+        shown = 2 if 1.3 <= width < 2 else max(1, round(width)) if width >= 0.75 else width
+        return shown, kind, el.get("stroke")
+
+    def leftover_lines(self):
+        """칸 테두리로 옮긴 표 선에서 어느 칸도 그리지 않은 구간"""
+        out = []
+        for s in self.lines:
+            if not s.painted:
+                continue
+            across = s.box[2] - s.box[0] > s.box[3] - s.box[1]
+            axis = "x" if across else "y"
+            low, high = sorted((_f(s.el, axis + "1"), _f(s.el, axis + "2")))
+            for a, b in sorted(s.painted) + [(high, high)]:
+                if min(a, high) - low > 3:
+                    el = ET.Element(s.el.tag, {**s.el.attrib, axis + "1": str(low), axis + "2": str(min(a, high))})
+                    out.append(Item(el, _box(el), s.order))
+                low = max(low, b)
+        return out
 
     def paint(self, fill, box):
         match = re.match(r"url\(#(.+)\)", fill or "")
@@ -711,9 +770,11 @@ class Page:
                 b = data["bbox"]
                 made = self.table(data)
                 if made:
-                    made.margin = (b["y"] - cursor, made.xs[0] - left)
+                    # 테두리가 합쳐진 표는 바깥 테두리의 절반만큼 줄 높이 합보다 크다
+                    above, below = (width / 2 for width in made.outer)
+                    made.margin = (b["y"] - above - cursor, made.xs[0] - left)
                     out.append(made)
-                    cursor = b["y"] + sum(h for h, _ in made.rows)
+                    cursor = b["y"] + sum(h for h, _ in made.rows) + below
         return out
 
     def _nested(self, node):
@@ -840,7 +901,7 @@ class Page:
         # 쪽 바탕과 같은 흰 사각형은 뺀다
         rest = [s for s in self.shapes if not s.used and not (
             s.el.tag == SVG + "rect" and s.el.get("fill") == "#ffffff" and s.el.get("stroke", "none") == "none"
-            and (s.box[2] - s.box[0]) > width * 0.7 and (s.box[3] - s.box[1]) > height * 0.7)]
+            and (s.box[2] - s.box[0]) > width * 0.7 and (s.box[3] - s.box[1]) > height * 0.7)] + self.leftover_lines()
         page_level = []
         spans = defaultdict(list)
         for s in rest:
@@ -893,8 +954,8 @@ class Cell:
 
 
 class TableOut:
-    def __init__(self, xs, rows):
-        self.xs, self.rows, self.margin = xs, rows, (0, 0)
+    def __init__(self, xs, rows, outer):
+        self.xs, self.rows, self.margin, self.outer = xs, rows, (0, 0), outer
 
     def html(self, page):
         out = [f'<table style="margin:{n(self.margin[0])}px 0 0 {n(self.margin[1])}px;width:{n(self.xs[-1] - self.xs[0])}px"><colgroup>'
@@ -1407,8 +1468,8 @@ def katex_css():
 # ───────────────────────── 빠진 것 찾기 ─────────────────────────
 def squeeze(text):
     """견줄 글자만 남긴다. 사용자 정의 영역 글자는 rhwp가 다른 글자로 바꾸므로 뺀다."""
-    return "".join("·" if ch == "\u2024" else ch for ch in text if not ch.isspace() and not 0xE000 <= ord(ch) < 0xF900
-                   and ord(ch) < 0xF0000 and ch not in "\u200b\ufeff\u00ad")
+    return "".join("·" if ch == "\u2024" else ch for ch in text if not ch.isspace() and not private(ch)
+                   and ch not in "\u200b\ufeff\u00ad")
 
 
 def check_loss(sections, equations, text, made):
@@ -1433,7 +1494,8 @@ def check_loss(sections, equations, text, made):
             pieces = [own[i:i + 12] for i in range(0, len(own), 12)]
             if not any(piece in shown for piece in pieces):
                 lost.append(own[:60])
-    return {"text": {"source": sum(source.values()), "missing": missing, "examples": lost[:10]},
+    return {"text": {"source": sum(source.values()), "missing": missing, "examples": lost[:10],
+                     "special_missing": made["lost_marks"]},
             "equations": {"source": len(equations), "missing": max(0, len(equations) - len(set(made["math"])) - made["math_drawn"]),
                           "as_drawing": made["math_drawn"]},
             "tables": {"source": count["tbl"], "result": made["tables"], "missing": max(0, count["tbl"] - made["tables"])},
@@ -1447,6 +1509,8 @@ def loss_lines(report):
     names = {"text": "글자", "equations": "수식", "tables": "표", "images": "그림", "objects": "도형"}
     lines = [f"{names[key]} {report[key]['source']}개 중 {report[key]['missing']}개가 빠졌어요"
              for key in names if report[key]["missing"] > 0]
+    if report["text"]["special_missing"]:
+        lines.append(f"한글 전용 특수문자 {report['text']['special_missing']}개가 빠졌어요")
     if report["equations"]["as_drawing"]:
         lines.append(f"수식 {report['equations']['as_drawing']}개는 글자가 아닌 그림으로 넣었어요")
     if report["objects"]["groups_missing"]:
@@ -1535,13 +1599,14 @@ def convert(source, output, media=None):
             saved, object_warnings = read_objects(source, hwpx, layouts, media, work)
         except Exception as exc:                          # 본문 변환은 계속한다
             saved, object_warnings = {}, [f"그리기 개체를 따로 읽지 못했어요: {exc}"]
-        made = {"math": [], "math_drawn": 0, "dropped": Counter(), "objects": count_objects(sections, layouts)}
+        made = {"math": [], "math_drawn": 0, "lost_marks": 0, "dropped": Counter(), "objects": count_objects(sections, layouts)}
         for number, (svg, tree, own) in enumerate(zip(drawings, layouts, match_equations(equations, layouts, drawings)), 1):
             page = Page(number, svg, tree, fonts, rotations, own)
             pages.append(page.render())
             left_over += page.left_over
             made["math"] += page.math_used
             made["math_drawn"] += page.math_drawn
+            made["lost_marks"] += page.lost_marks
             made["dropped"] += page.dropped
         body, classes = share_styles("\n".join(pages))
         made["tables"], made["images"] = body.count("<table"), body.count("<img")
