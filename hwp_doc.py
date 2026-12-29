@@ -253,6 +253,19 @@ def _box(el):
     return (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)
 
 
+def is_arrowhead(el, stroke):
+    """el이 선 stroke의 한쪽 끝에 붙은 세모인가"""
+    if el.tag != SVG + "path" or stroke.tag not in (SVG + "path", SVG + "line") or el.get("stroke", "none") != "none":
+        return False
+    d = el.get("d", "")
+    if re.sub(r"[^A-Za-z]", "", d) != "MLLZ":
+        return False
+    number = r"-?\d+(?:\.\d+)?"
+    tip = [float(v) for v in re.findall(number, d)[:2]]
+    line = [float(v) for v in re.findall(number, stroke.get("d", ""))] or [_f(stroke, key) for key in ("x1", "y1", "x2", "y2")]
+    return any(math.dist(tip, end) < 0.1 for end in (line[:2], line[-2:]))
+
+
 def read_svg(path):
     """-> (도형 Item 목록, 글자 Item 목록, {id: defs 요소}, 읽지 못한 요소 수)"""
     shapes, chars, defs, order, dropped = [], [], {}, 0, Counter()
@@ -348,6 +361,12 @@ class Page:
                 edges = (c["x"], c["y"], c["x"] + c["w"], c["y"] + c["h"])
                 found += [s.order for s in free
                           if max(abs(p - q) for p, q in zip(s.box, edges)) < 3 + _f(s.el, "stroke-width") / 2]
+            if found:                                 # 맨 끝 도형의 화살촉은 배치 트리에 없으니 이어서 찾는다
+                later = sorted((s for s in free if s.order >= max(found)), key=lambda s: s.order)
+                for s in later[1:]:
+                    if not is_arrowhead(s.el, later[0].el):
+                        break
+                    found.append(s.order)
             for s in free:
                 if found and min(found) <= s.order <= max(found):
                     s.group = group
@@ -370,7 +389,7 @@ class Page:
         self.math_used.append(eq["index"])
         color = f";color:{eq['color']}" if eq["color"].lower() not in ("#000000", "") else ""
         return (f'<span class="q" data-w="{n(node["bbox"]["w"])}" style="width:{n(node["bbox"]["w"])}px{extra}">'
-                f'<span class="e" style="font-size:{n(eq["size"])}px{color}"><i></i>\x01{eq["index"]}\x02</span></span>')
+                f'<span class="e" style="font-size:{n(eq["size"] * 2)}px{color}"><i></i><span class="k">\x01{eq["index"]}\x02</span></span></span>')
 
     # ── 글 ──
     def take(self, run):
@@ -379,7 +398,7 @@ class Page:
         found = [c for k in range(int(b["y"] // 8) - 1, int((b["y"] + b["h"]) // 8) + 2) for c in self.rows.get(k, ())
                  if not c.used and b["y"] <= c.y <= b["y"] + b["h"] + 2
                  and b["x"] - 1 <= c.x <= b["x"] + b["w"] + 0.5]
-        want = [c for c in run["text"] if not c.isspace()]
+        want = [c for c in (run.get("displayText") or run["text"]) if not c.isspace()]
         found.sort(key=lambda c: c.order)
         picked, k = [], 0
         for item in found:                         # 겹친 글상자가 있으면 글자가 맞는 것만
@@ -408,7 +427,7 @@ class Page:
             if run["type"] != "TextRun":
                 continue
             items = self.take(run)
-            text = run["text"]
+            text = run.get("displayText") or run["text"]     # 각주 번호는 displayText에만 있다
             flat = [(ch, it.x if i == 0 else None, it) for it in items for i, ch in enumerate(it.text) if not ch.isspace()]
             k = 0
             for ch in text:
@@ -712,6 +731,8 @@ class Page:
                 body.append(text)
             defs = "".join(to_svg(simple_gradient(d)) for d in needed.values())
             text = (f"<defs>{defs}</defs>" if defs else "") + "".join(body)
+            if "<text" not in text:                   # 도형마다 한 줄씩. 글자가 있으면 공백이 보일 수 있어 그대로 둔다
+                text = "\n" + text.replace("><", ">\n<") + "\n"
             text = re.sub(r'(url\(#|\bid=")', rf"\g<1>p{self.number}", text)
             group = cluster[0].group
             link = f' data-gtree="{html.escape(group["file"])}"' if group and group.get("file") else ""
@@ -736,7 +757,7 @@ class Page:
                     flush()
             cluster.append(item)
         flush()
-        return "".join(out)
+        return "\n".join(out)
 
     def svg_fonts(self, el):
         """도형 안에 그대로 남는 글자도 문서에 넣은 글꼴을 쓰게 한다."""
@@ -776,8 +797,8 @@ class Page:
         width, height = self.tree["bbox"]["w"], self.tree["bbox"]["h"]
         parts = []
         for node in self.tree["children"]:
-            if node["type"] in ("Body", "Header", "Footer"):
-                name = {"Body": "main", "Header": "header", "Footer": "footer"}[node["type"]]
+            if node["type"] in ("Body", "Header", "Footer", "FootnoteArea"):
+                name = {"Body": "main", "Header": "header", "Footer": "footer", "FootnoteArea": "aside"}[node["type"]]
                 columns = [c for c in node.get("children", []) if c["type"] == "Column"] or [node]
                 for column in columns:
                     b = column["bbox"]
@@ -846,8 +867,8 @@ class Page:
                 face, _, fake = [self.fonts.pick(*c.style[:1], c.style[2], c.style[3], ch) for ch in c.text][0]
                 out.append(f'<span class="x" style="left:{n(c.x)}px;top:{n(c.y - c.style[1] * 0.8)}px;'
                                f'font:{"bold " if fake else ""}{n(c.style[1])}px/1 {face};color:{c.style[4]}">{html.escape(c.text)}</span>')
-        return (f'<section class="page" id="page{self.number}" style="width:{n(width)}px;height:{n(height)}px">'
-                f'{"".join(out)}</section>')
+        return (f'<section class="page" id="page{self.number}" style="width:{n(width)}px;height:{n(height)}px">\n'
+                + "\n".join(part for part in out if part) + "\n</section>")
 
     def join(self, body):
         return "".join(part if isinstance(part, str) else part.html(self) for part in body)
@@ -1202,15 +1223,30 @@ def count_objects(sections, trees):
 
 
 # ───────────────────────── 수식 ─────────────────────────
-WORDS = {"THEREFORE": "∴", "BECAUSE": "∵", "LRARROW": "⇔", "DELTA": "Δ", "LSLANT": "/", "BULLET": "∙"}
+WORDS = {"THEREFORE": "∴", "BECAUSE": "∵", "LSLANT": "/", "BULLET": "∙",
+         "larrow": "←", "rarrow": "→", "uparrow": "↑", "downarrow": "↓", "lrarrow": "↔", "udarrow": "↕",
+         "LARROW": "⇐", "RARROW": "⇒", "UPARROW": "⇑", "DOWNARROW": "⇓", "LRARROW": "⇔", "UDARROW": "⇕",
+         "nwarrow": "↖", "nearrow": "↗", "searrow": "↘", "swarrow": "↙",
+         "GAMMA": "Γ", "DELTA": "Δ", "THETA": "Θ", "LAMBDA": "Λ", "XI": "Ξ", "PI": "Π", "SIGMA": "Σ", "UPSILON": "Υ",
+         "PHI": "Φ", "PSI": "Ψ", "OMEGA": "Ω"}
+
+GLUED = re.compile(r"(?<![A-Za-z\\])(sinh|cosh|tanh|coth|(?:sin|cos(?!ec)|tan|cot)(?!h(?![A-Za-z]))|sec|csc|min)(?=[A-Za-z])")
+UPRIGHT = re.compile(r"(?<![\\A-Za-z])(cot|sec|csc|cosec|coth|det|gcd|dim|ker|hom|arg|mod|Pr|lg)(?![A-Za-z])")
 
 
 def to_latex(script):
     """hml2html의 변환기가 놓치는 낱말만 먼저 기호로 바꾼다."""
     script = re.sub(r"(?<![A-Za-z])(" + "|".join(WORDS) + r")(?![A-Za-z])", lambda m: f" {WORDS[m[1]]} ", script)
+    # 한글은 붙여 쓴 sint도 함수 sin(정체)과 변수 t(이탤릭)로 읽는다. 따옴표 안은 글이므로 둔다
+    script = "".join(part if part.startswith('"') else GLUED.sub(r"\1 ", part) for part in re.split(r'("[^"]*")', script))
     script = script.replace("!=", " ≠ ").replace("==", " ≡ ")
     latex = hwp_script_to_latex(re.sub(r"\brm\s+bold\b", "bold", script))
-    return re.sub(r"(?<![\\A-Za-z])bold(?=[\s{\\])", r"\\boldsymbol ", latex)
+    latex = re.sub(r"(?<![\\A-Za-z])bold(?=[\s{\\])", r"\\boldsymbol ", latex)
+    latex = UPRIGHT.sub(lambda m: rf"\operatorname{{{m[1]}}}" if m[1] in ("cosec", "mod") else rf"\{m[1]} ", latex)
+    inner = r"\{((?:[^{}]|\{[^{}]*\})*)\}"
+    latex = re.sub(r"(?<![\\A-Za-z])root\s*" + inner + r"\s*of\s*" + inner, r"\\sqrt[\1]{\2}", latex)
+    # 한글은 프라임 뒤에 아래첨자를 잇는다. 그대로 두면 KaTeX가 둘을 위아래로 쌓는다
+    return re.sub(r"(\\[A-Za-z]+|[A-Za-z])\s*((?:'\s*)+)_", lambda m: "{" + m[1] + m[2].replace(" ", "") + "}_", latex)
 
 
 def read_equations(sections):
@@ -1242,6 +1278,9 @@ def read_equations(sections):
     if done.returncode == 0:
         for eq, made in zip(result, json.loads(done.stdout)):
             eq["html"] = made if eq["script"].strip() else None
+        for eq, code in zip(result, latex):
+            # &와 < 뒤를 띄우면 HTML에서 &amp;로 바꾸지 않아도 되어 코드를 그대로 읽고 고칠 수 있다
+            eq["latex"] = re.sub(r"([&<])(?! )", r"\1 ", " ".join(code.split()))
     return result
 
 
@@ -1333,6 +1372,15 @@ def match_equations(equations, trees, svgs):
     return out
 
 
+def katex_js():
+    """아래첨자를 KaTeX 기본(0.15em)보다 한글 수식처럼 더 내린다. 덜 내리면 숫자 첨자가 옆 글자와 나란해 보인다."""
+    text = (KATEX / "katex.min.js").read_text(encoding="utf-8")
+    made, count = re.subn(r"sub1:\[[^\]]*\]", "sub1:[.24,.24,.24]", text)
+    if count != 1:
+        raise RuntimeError("KaTeX에서 아래첨자 위치 값을 찾지 못했습니다")
+    return made
+
+
 def katex_css():
     text = (KATEX / "katex.min.css").read_text(encoding="utf-8")
 
@@ -1417,9 +1465,9 @@ def share_styles(text):
 # ───────────────────────── 실행 ─────────────────────────
 STYLE = """body{margin:0;background:#d8d8d8;color:#000}
 .page{position:relative;margin:12px auto;background:#fff;overflow:hidden}
-main,header,footer,.b,.s,.x{position:absolute}
-main,header,footer,.c{display:flow-root}
-main,header,footer{z-index:1}.b,.x{z-index:2}
+main,header,footer,aside,.b,.s,.x{position:absolute}
+main,header,footer,aside,.c{display:flow-root}
+main,header,footer,aside{z-index:1}.b,.x{z-index:2}
 p{position:relative;z-index:1;margin:0;font-size:0;line-height:0}
 .l{display:inline-block;width:100%;white-space:pre;vertical-align:top;font-size:0}
 table{position:relative;border-collapse:collapse;table-layout:fixed;border-spacing:0}
@@ -1427,16 +1475,27 @@ td{padding:0;vertical-align:top}
 .c{position:relative;height:0}
 .x{white-space:pre}
 .q{display:inline-block;position:relative;height:0;vertical-align:baseline;white-space:nowrap}
-.e{position:absolute;left:0;top:-200px;display:flex;align-items:baseline;transform-origin:0 0}
+.e{position:absolute;left:0;top:-200px;display:flex;align-items:baseline;transform-origin:0 200px;transform:scale(.5)}
 .e i{display:block;width:0;height:200px;flex:none}.e .katex{font-size:1em}
 .e .katex .arraycolsep{width:.12em!important}
 @media print{body{background:none}.page{margin:0;break-after:page}}"""
 
 
-# 글꼴이 달라 생기는 폭 차이를 원본 수식의 폭에 맞춘다
+# 본문의 LaTeX(.k)를 그린 다음, 글꼴이 달라 생기는 폭 차이를 원본 수식의 폭에 맞춘다. 큰 괄호부터 줄이고 모자라면 전체를 줄인다.
+# 브라우저의 최소 글꼴 크기 설정이 첨자를 키우지 못하게 수식은 두 배로 그려 반으로 줄인다(.e)
 FIT = """<script>
-(function(){function fit(){var q=[].slice.call(document.querySelectorAll(".q")),w=q.map(function(x){return x.firstChild.offsetWidth});
-q.forEach(function(x,i){var r=w[i]?x.dataset.w/w[i]:1;if(Math.abs(r-1)>.01)x.firstChild.style.transform="scaleX("+Math.max(.5,Math.min(1.6,r))+")"})}
+(function(){[].forEach.call(document.querySelectorAll(".k"),function(x){
+x.innerHTML=katex.renderToString("\\\\displaystyle "+x.textContent,{output:"html",strict:"ignore",throwOnError:false,
+macros:{"\\\\arraystretch":"0.85"}})});
+function fit(){var q=[].slice.call(document.querySelectorAll(".q")).map(function(x){
+var e=x.firstChild,w=e.offsetWidth,t=2*x.dataset.w,d=[],s=0;
+if(w&&t/w<.97)[].forEach.call(e.querySelectorAll(".mopen,.mclose"),function(m){
+if(!m.querySelector(".delimsizing.mult,.size3,.size4")&&!m.matches(".size3,.size4"))return;
+var p=m.querySelector(".vlist-t")||m,v=p.offsetWidth||2*p.getBoundingClientRect().width,g=parseFloat(getComputedStyle(p).marginRight)||0;d.push([p,v,g]);s+=v+g});
+var k=s?Math.max(.45,Math.min(1,(t-w+s)/s)):1;return{e:e,d:d,k:k,r:w?t/(w-s*(1-k)):1}});
+q.forEach(function(o){if(o.k<1)o.d.forEach(function(a){var c=a[0].style;if(!a[0].matches(".vlist-t"))c.display="inline-block";
+c.transformOrigin="0 0";c.transform="scaleX("+o.k+")";c.marginRight=a[2]*o.k-a[1]*(1-o.k)+"px"});
+if(Math.abs(o.r-1)>.01)o.e.style.transform="scale("+Math.max(.5,Math.min(1.6,o.r))/2+",.5)"})}
 document.fonts?document.fonts.ready.then(fit):fit()})()
 </script>
 """
@@ -1478,15 +1537,18 @@ def convert(source, output, media=None):
                   **check_loss(sections, equations, text, made)}
         report["saved_objects"] = saved
         report["warnings"] = loss_lines(report) + object_warnings
-        body = re.sub(r"\x01(\d+)\x02", lambda m: equations[int(m[1])]["html"], body)
-        math_css, fit = (f"<style>\n{katex_css()}\n</style>\n", FIT) if made["math"] else ("", "")
+        body = re.sub(r"\x01(\d+)\x02", lambda m: equations[int(m[1])]["latex"], body)
+        body = body.replace("</p><p", "</p>\n<p")
+        # 열어 봤을 때 본문이 먼저 보이도록 글꼴과 KaTeX는 맨 끝에 둔다
+        math = (f"<style>\n{katex_css()}\n</style>\n<script>\n{katex_js()}\n</script>\n"
+                + FIT) if made["math"] else ""
         size = re.search(r'style="width:([\d.]+)px;height:([\d.]+)px"', pages[0])
         output.write_text(f'<!DOCTYPE html>\n<html lang="ko"><head><meta charset="utf-8">'
                           f'<meta name="viewport" content="width=device-width,initial-scale=1">\n'
-                          f"<title>{html.escape(source.stem)}</title>\n{math_css}<style>\n{STYLE}\n"
+                          f"<title>{html.escape(source.stem)}</title>\n<style>\n{STYLE}\n"
                           f"@page{{size:{size[1]}px {size[2]}px;margin:0}}\n</style>\n"
-                          f"<style>\n{classes}\n</style>\n<style>\n{fonts.css()}\n</style></head>\n<body>\n" + body
-                          + f"\n{fit}</body></html>\n", encoding="utf-8")
+                          f"<style>\n{classes}\n</style></head>\n<body>\n" + body
+                          + f"\n\n<!-- 아래는 글꼴과 수식을 그리는 프로그램이라 고칠 것이 없습니다 -->\n<style>\n{fonts.css()}\n</style>\n{math}</body></html>\n", encoding="utf-8")
     return report
 
 
