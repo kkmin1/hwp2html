@@ -1636,7 +1636,7 @@ def share_styles(text):
 
 # ───────────────────────── 실행 ─────────────────────────
 STYLE = """body{margin:0;background:#d8d8d8;color:#000}
-.page{position:relative;margin:12px auto;background:#fff;overflow:hidden}
+.page{position:relative;margin:12px auto;background:#fff;overflow:hidden;content-visibility:auto}
 main,header,footer,aside,.b,.s,.x{position:absolute}
 main,header,footer,aside,.c{display:flow-root}
 main,header,footer,aside{z-index:1}.b,.x{z-index:2}
@@ -1650,16 +1650,22 @@ td{padding:0;vertical-align:top}
 .e{position:absolute;left:0;top:-200px;display:flex;align-items:baseline;transform-origin:0 200px;transform:scale(.5)}
 .e i{display:block;width:0;height:200px;flex:none}.e .katex{font-size:1em}
 .e .katex .arraycolsep{width:.12em!important}
-@media print{body{background:none}.page{margin:0;break-after:page}}"""
+.w .k{visibility:hidden}
+@media print{body{background:none}.page{margin:0;break-after:page;content-visibility:visible}}"""
 
 
 # 본문의 LaTeX(.k)를 그린 다음, 글꼴이 달라 생기는 폭 차이를 원본 수식의 폭에 맞춘다. 큰 괄호부터 줄이고 모자라면 전체를 줄인다.
 # 브라우저의 최소 글꼴 크기 설정이 첨자를 키우지 못하게 수식은 두 배로 그려 반으로 줄인다(.e)
+# 수식이 수천 개면 한꺼번에 그리는 데 몇 초가 걸린다. 보이는 쪽과 그 앞뒤부터 그리고 나머지는 브라우저가 쉴 때 한 쪽씩 그린다.
+# 아직 그리지 않은 쪽(.w)의 LaTeX는 감춘다. 인쇄할 때는 남은 쪽을 모두 그린다
 FIT = """<script>
-(function(){[].forEach.call(document.querySelectorAll(".k"),function(x){
+(function(){var left=[].filter.call(document.querySelectorAll(".page"),function(p){return p.querySelector(".k")});
+left.forEach(function(p){p.classList.add("w")});
+function draw(p){var i=left.indexOf(p);if(i<0)return;left.splice(i,1);
+[].forEach.call(p.querySelectorAll(".k"),function(x){
 x.innerHTML=katex.renderToString("\\\\displaystyle "+x.textContent,{output:"html",strict:"ignore",throwOnError:false,
 macros:{"\\\\arraystretch":"0.85"}})});
-function fit(){var q=[].slice.call(document.querySelectorAll(".q")).map(function(x){
+var q=[].slice.call(p.querySelectorAll(".q")).map(function(x){
 var e=x.firstChild,w=e.offsetWidth,t=2*x.dataset.w,d=[],s=0;
 if(w&&t&&t/w<.97)[].forEach.call(e.querySelectorAll(".mopen,.mclose"),function(m){
 if(!m.querySelector(".delimsizing.mult,.size3,.size4")&&!m.matches(".size3,.size4"))return;
@@ -1667,8 +1673,16 @@ var p=m.querySelector(".vlist-t")||m,v=p.offsetWidth||2*p.getBoundingClientRect(
 var k=s?Math.max(.45,Math.min(1,(t-w+s)/s)):1;return{e:e,d:d,k:k,r:w&&t?t/(w-s*(1-k)):1}});
 q.forEach(function(o){if(o.k<1)o.d.forEach(function(a){var c=a[0].style;if(!a[0].matches(".vlist-t"))c.display="inline-block";
 c.transformOrigin="0 0";c.transform="scaleX("+o.k+")";c.marginRight=a[2]*o.k-a[1]*(1-o.k)+"px"});
-if(Math.abs(o.r-1)>.01)o.e.style.transform="scale("+Math.max(.5,Math.min(1.6,o.r))/2+",.5)"})}
-document.fonts?document.fonts.ready.then(fit):fit()})()
+if(Math.abs(o.r-1)>.01)o.e.style.transform="scale("+Math.max(.5,Math.min(1.6,o.r))/2+",.5)"});
+p.classList.remove("w")}
+function idle(f){window.requestIdleCallback?requestIdleCallback(f):setTimeout(f,30)}
+function rest(){if(left.length){draw(left[0]);idle(rest)}}
+function start(){if(window.IntersectionObserver){var o=new IntersectionObserver(function(a){a.forEach(function(e){
+if(e.isIntersecting){o.unobserve(e.target);draw(e.target)}})},{rootMargin:"1200px 0px"});left.forEach(function(p){o.observe(p)})}
+idle(rest)}
+window.addEventListener("beforeprint",function(){left.slice().forEach(draw)});
+var f=[];if(document.fonts)document.fonts.forEach(function(x){if(/KaTeX/.test(x.family))f.push(x.load())});
+Promise.all(f).then(start,start)})()
 </script>
 """
 
