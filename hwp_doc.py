@@ -323,7 +323,7 @@ def read_svg(path):
             item.x, item.y, item.text = x, y, el.text
             item.style = (el.get("font-family", ""), size, el.get("font-weight") == "bold", scale,
                           el.get("fill", "#000000"), el.get("stroke") and (el.get("stroke"), _f(el, "stroke-width")),
-                          el.get("font-style") == "italic")
+                          el.get("font-style", "normal"))   # "oblique 18.418deg"처럼 각도까지 적혀 있다
             chars.append(item)
             return
         box = _box(el)
@@ -525,7 +525,7 @@ class Page:
                 cursor = x + w
                 at += 1
                 continue
-            face, fake, y, (chain, size, bold, scale, fill, stroke, italic) = key
+            face, fake, y, (chain, size, bold, scale, fill, stroke, slant) = key
             start = items[0][1] if items[0][1] is not None else cursor
             deltas, gaps = [], []
             for i, (ch, x, adv) in enumerate(items):
@@ -551,7 +551,7 @@ class Page:
                 else:
                     i += 1
             word = statistics.median(gaps) if gaps else 0
-            css = [f"font:{'italic ' if italic else ''}{'bold ' if fake else ''}{n(size)}px/0 {face}"]
+            css = [f"font:{'' if slant == 'normal' else slant + ' '}{'bold ' if fake else ''}{n(size)}px/0 {face}"]
             if fill not in ("#000000", "black"):
                 css.append(f"color:{fill}")
             if stroke:
